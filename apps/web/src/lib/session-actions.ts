@@ -1,75 +1,41 @@
-import type {
-  ArchiveSessionResponse,
-  HandoffSessionRequest,
-  ProviderInfo,
-  Session,
+import {
+  type ArchiveSessionResponse,
+  describeUnpushedWork,
+  type HandoffSessionRequest,
+  type Session,
+  type UnpushedWork,
 } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
-import { copyWithFeedback } from "./copy";
-import { useSnapshotData } from "./queries";
+import { copyWithFeedback, notifyCopyFailed } from "./copy";
+import { saveMarkdown } from "./download";
+import { platform } from "./platform";
+import { useProject, useSnapshotData } from "./queries";
+import {
+  canReview,
+  canStop,
+  forkBlocked,
+  forkSupported,
+  notARepoReason,
+  useHandoffBlocked,
+  useReviewBlocked,
+} from "./session-availability";
 
-/** Sessions that can be stopped from a menu: ones with a turn running or a question open. */
-export const canStop = (session: Pick<Session, "status">) =>
-  session.status === "running" || session.status === "waiting";
-
-const NOT_STARTED = new Set<Session["status"]>(["created", "queued", "starting"]);
-
-/**
- * Whether the Fork action applies to a session at all: an agent session on a provider that
- * reports `capabilities.fork` (Principle 5: never the provider's name).
- */
-export const forkSupported = (session: Session, provider: ProviderInfo | undefined) =>
-  session.role === "agent" && provider?.capabilities.fork === true;
-
-/**
- * Why a session that supports forking can't be forked right now, or null when it can (the
- * server checks the same, §9).
- */
-export function forkBlocked(session: Session): string | null {
-  if (session.status === "waiting") return "Answer what it's waiting on first";
-  if (canStop(session)) return "Wait for the running turn to finish";
-  if (NOT_STARTED.has(session.status)) return "The session hasn't started yet";
-  if (!session.resumeToken) return "No conversation to fork yet";
-  if (!session.branch) return "Only sessions on a git branch can be forked";
-  return null;
-}
-
-/**
- * Why an agent session can't be handed off right now, or null when it can (the server checks
- * the same, §9). Unlike a fork it needs no provider capability and no resume token, but it
- * needs work: `turns` is how many turns the session has had, as the server counts them
- * (subagents' included); undefined when not known here, and then the server decides.
- */
-export function handoffBlocked(session: Session, turns: number | undefined): string | null {
-  if (session.status === "waiting") return "Answer what it's waiting on first";
-  if (canStop(session)) return "Wait for the running turn to finish";
-  if (NOT_STARTED.has(session.status)) return "The session hasn't started yet";
-  if (!session.branch) return "Only sessions on a git branch can be handed off";
-  if (turns === 0) return "Nothing to hand off yet";
-  return null;
-}
-
-/**
- * How many turns a session has had, from its loaded transcript (the session on screen: a
- * transcript is only kept once its snapshot, every turn included, has loaded); undefined when
- * it isn't loaded.
- */
-export function useTurnCount(sessionId: string): number | undefined {
-  return useTranscriptsStore((s) => {
-    const transcript = s.byId[sessionId];
-    return transcript ? Object.keys(transcript.turns).length : undefined;
-  });
-}
-
-/** `handoffBlocked` for a session, with its turn count from the loaded transcript. */
-export function useHandoffBlocked(session: Session): string | null {
-  return handoffBlocked(session, useTurnCount(session.id));
-}
+export {
+  canReview,
+  canStop,
+  forkBlocked,
+  forkSupported,
+  handoffBlocked,
+  NOT_A_REPO_ACTION_REASON,
+  reviewBlocked,
+  useHandoffBlocked,
+  useReviewBlocked,
+  useTurnCount,
+} from "./session-availability";
 
 /**
  * Hand a session off (§9): a new session on the chosen provider with this one's code and a
@@ -113,23 +79,56 @@ const brief = (text: string | null) =>
   text && text.length > 160 ? `${text.slice(0, 159).trimEnd()}…` : (text ?? undefined);
 
 /**
+ * Whether pushing the session's branch would save work a container was kept for: its checked-out
+ * branch has commits no remote has (#337).
+ */
+export const canPushFirst = (unpushed: UnpushedWork | undefined) =>
+  unpushed?.current != null && unpushed.branches.some((b) => b.name === unpushed.current);
+
+/**
+ * A toast whose text takes the full width, with its buttons on a row of their own below (two
+ * long labels beside the text squeeze it into a narrow column). Important: sonner's own rule for
+ * the content outranks a utility.
+ */
+const WIDE_ACTIONS = {
+  toast: "flex-wrap",
+  content: "basis-[calc(100%-2rem)]!",
+  actionButton: "ml-1.5!",
+};
+
+/**
  * Toast for an archive: what happened to the worktree, with Undo. A worktree kept because of
  * uncommitted changes offers Remove anyway; a removal that failed (a file still in use) offers
- * Try again.
+ * Try again. A container kept because its clone holds work that exists nowhere else (#337) says
+ * what, offers Push the branch first when that would save it, and Delete anyway, saying the work
+ * is deleted for good.
  */
 export function announceArchive(
   result: ArchiveSessionResponse,
-  actions: { undo: () => void; retry: () => void; force: () => void },
+  actions: { undo: () => void; retry: () => void; force: () => void; push: () => void },
 ): void {
   const undo = { label: "Undo", onClick: actions.undo };
-  const { status, message: detail } = result.worktree;
+  const { status, message: detail, unpushed } = result.worktree;
   if (status === "removed") {
-    toast.success("Session archived and its worktree removed", {
-      action: undo,
-      description: brief(detail),
-    });
+    toast.success(
+      unpushed
+        ? "Session archived and its container deleted"
+        : "Session archived and its worktree removed",
+      { action: undo, description: brief(detail) },
+    );
   } else if (status === "none") {
     toast.success("Session archived", { action: undo });
+  } else if (status === "kept_changes" && unpushed) {
+    const work = describeUnpushedWork(unpushed);
+    const remove = { label: "Delete anyway", onClick: actions.force };
+    const push = { label: "Push the branch first", onClick: actions.push };
+    toast.warning("Session archived. Its container was kept: it holds work that isn't pushed.", {
+      description: `${work.charAt(0).toUpperCase()}${work.slice(1)}. Delete anyway deletes this work for good.`,
+      action: canPushFirst(unpushed) ? push : remove,
+      cancel: canPushFirst(unpushed) ? remove : undo,
+      duration: 20_000,
+      classNames: WIDE_ACTIONS,
+    });
   } else if (status === "kept_changes") {
     toast("Session archived. The worktree has uncommitted changes, so it was kept.", {
       action: { label: "Remove anyway", onClick: actions.force },
@@ -149,7 +148,7 @@ export function announceArchive(
 /**
  * Fork a session (§9): at its latest moment, or from a finished turn of its own ("Fork from
  * here"), then open the fork. `canFork` says whether the provider can fork at all, `blocked`
- * why it can't right now (null when it can).
+ * why it can't right now (null when it can), `notARepo` that it never can in this project.
  */
 export function useForkSession(session: Session) {
   const client = useClient();
@@ -174,10 +173,13 @@ export function useForkSession(session: Session) {
     (s) => s.runner.providers.find((p) => p.id === session.provider),
     undefined,
   );
+  const project = useProject(session.projectId);
   const canFork = forkSupported(session, provider);
   return {
     canFork,
-    blocked: canFork ? (fork.isPending ? "Forking…" : forkBlocked(session)) : null,
+    blocked: canFork ? (fork.isPending ? "Forking…" : forkBlocked(session, project)) : null,
+    /** The project folder isn't a git repository, so no fork can be made there (§9). */
+    notARepo: notARepoReason(project) !== null,
     /** A fork is under way (its "Forking the session…" toast is showing). */
     pending: fork.isPending,
     /** Fork at the latest moment, or through the end of `turnId`. */
@@ -185,10 +187,14 @@ export function useForkSession(session: Session) {
   };
 }
 
+/** The second line under Copy and Download as Markdown: the export hides secrets (§13). */
+export const MARKDOWN_HINT = "Secrets redacted";
+
 /**
  * What you can do to a session from its row menu, the thread header's ⋯ menu or the command
- * palette: open, rename, copy its link, make an automation from it, stop, fork, archive (with
- * Undo) and unarchive. They all use this, so they show the same toasts.
+ * palette: open, rename, copy its link, copy or download it as Markdown, make an automation from
+ * it, stop, fork, hand off, review with another agent, archive (with Undo) and unarchive. They
+ * all use this, so they show the same toasts.
  */
 export function useSessionActions(session: Session) {
   const client = useClient();
@@ -205,23 +211,57 @@ export function useSessionActions(session: Session) {
     onSuccess: () => toast.success("Session restored to the sidebar"),
     onError,
   });
+  const announce = (result: ArchiveSessionResponse, force: boolean) =>
+    announceArchive(result, {
+      undo: () => unarchive.mutate(),
+      retry: () => archive.mutate(force),
+      force: () => archive.mutate(true),
+      push: () => pushThenArchive.mutate(),
+    });
   const archive = useMutation({
     mutationFn: (force: boolean) => client.archiveSession(session.id, { force }),
-    onSuccess: (result, force) =>
-      announceArchive(result, {
-        undo: () => unarchive.mutate(),
-        retry: () => archive.mutate(force),
-        force: () => archive.mutate(true),
-      }),
+    onSuccess: announce,
     onError,
+  });
+  // A container kept for unpushed commits (#337): push its branch (with the brokered GitHub
+  // credential), then archive again, which removes the container when nothing else is left.
+  const pushThenArchive = useMutation({
+    mutationFn: async () => {
+      await client.gitPush(session.id, {});
+      return client.archiveSession(session.id, { force: false });
+    },
+    onSuccess: (result) => announce(result, false),
+    onError: (error) => toast.error("Couldn't push the branch", { description: message(error) }),
   });
   const rename = useMutation({
     mutationFn: (title: string) => client.updateSession(session.id, { title }),
     onError,
   });
+  // Share the transcript (§13): the server writes the Markdown, every thread included.
+  const exportMarkdown = useMutation({
+    mutationFn: async (how: "copy" | "download") => {
+      const file = await client.exportSession(session.id);
+      if (how === "download") {
+        saveMarkdown(file.fileName, file.markdown);
+        return { how, fileName: file.fileName, copied: false };
+      }
+      // Fetched first, so the click's gesture may have expired; a failed copy says so itself.
+      const copied = await platform.writeClipboard(file.markdown);
+      if (!copied) notifyCopyFailed();
+      return { how, fileName: file.fileName, copied };
+    },
+    onSuccess: ({ how, fileName, copied }) => {
+      if (how === "download") toast.success(`Downloaded ${fileName}`);
+      else if (copied) toast.success("Copied as Markdown");
+    },
+    onError: (error) => toast.error("Couldn't export the session", { description: message(error) }),
+  });
   const fork = useForkSession(session);
   const setHandoff = useUiStore((s) => s.setHandoff);
   const blocked = useHandoffBlocked(session);
+  const setReview = useUiStore((s) => s.setReview);
+  const reviewable = canReview(session);
+  const notReviewable = useReviewBlocked(session);
 
   return {
     open: () => void navigate({ to: "/sessions/$sessionId", params: { sessionId: session.id } }),
@@ -233,6 +273,10 @@ export function useSessionActions(session: Session) {
     copyLink: async () => {
       await copyWithFeedback(sessionLink(session.id), "Link copied");
     },
+    /** Copy the transcript as Markdown, to paste into an issue, a PR or a write-up. */
+    copyMarkdown: () => exportMarkdown.mutate("copy"),
+    /** Download the transcript as a `.md` file. */
+    downloadMarkdown: () => exportMarkdown.mutate("download"),
     canMakeAutomation: canMakeAutomation(session),
     /** Open the New automation editor prefilled from this session; nothing is saved yet. */
     makeAutomation: () => {
@@ -260,6 +304,12 @@ export function useSessionActions(session: Session) {
     /** Open the handoff dialog, with `provider` chosen when given. */
     handoff: (provider?: string) =>
       setHandoff({ sessionId: session.id, provider: provider ?? null }),
+    /** Agent sessions other than reviews can be reviewed: show "Review with another agent". */
+    canReview: reviewable,
+    /** Why the review can't start right now (null when it can). */
+    reviewBlocked: reviewable ? notReviewable : null,
+    /** Open the review dialog, with `provider` chosen when given. */
+    review: (provider?: string) => setReview({ sessionId: session.id, provider: provider ?? null }),
   };
 }
 

@@ -1,6 +1,15 @@
 import { z } from "zod";
 import { GitHubIssueRef, GitHubPrRef, Id, ProviderId, Timestamp } from "./common";
-import { AutonomyMode, FactoryLimits, FactoryLoopState } from "./factory";
+import { AutonomyMode, FactoryLimits, FactoryLoopState, MergePath } from "./factory";
+import { FactoryItemCost } from "./factory-cost";
+import { DigestFollowUps, FactoryFollowUp, ReviewFollowUps } from "./factory-follow-ups";
+import {
+  DigestLesson,
+  FactoryLesson,
+  LESSON_MAX,
+  LESSONS_DESCRIPTION,
+  LESSONS_PER_VERDICT,
+} from "./factory-lessons";
 import {
   Classification,
   DiscoveryArea,
@@ -8,10 +17,18 @@ import {
   PipelineStep,
   ScoutState,
   ScoutStatus,
+  SpecApproval,
+  SpecApprovalState,
   WorkTrust,
   WorkType,
 } from "./factory-pipeline";
 import { FactoryFailureKind, FactoryPrEntry } from "./factory-prs";
+import {
+  DigestSpotChecks,
+  FactorySpotChecks,
+  SpotCheck,
+  SpotCheckPercent,
+} from "./factory-spot-checks";
 
 /**
  * The factory loop of software-factory and dark-factory projects (§10.1): work items, merge
@@ -117,7 +134,24 @@ export const ReviewVerdict = z.object({
     notNeeded: z.boolean().optional(),
     note: z.string().optional(),
   }),
-  security: z.object({ concerns: z.array(z.string()).default([]) }),
+  security: z.object({
+    /**
+     * Blocking: each must be fixed in this pull request before it merges (the `security` merge
+     * check fails while any is listed), so an `approve` never lists one. What can wait goes in
+     * `followUps`.
+     */
+    concerns: z
+      .array(z.string())
+      .default([])
+      .describe(
+        "Blocking: security problems this pull request must fix before it merges (the merge waits on them), so never with `approve`. Anything that can wait goes in `followUps`.",
+      ),
+  }),
+  /**
+   * Non-blocking findings that can wait for their own issue (`factory-follow-ups.ts`). Absent on
+   * verdicts stored before they existed.
+   */
+  followUps: ReviewFollowUps.optional(),
   /**
    * What stops an approval, with `request_changes`. `pr` (the default, when absent): something
    * wrong with the pull request (a defect, a missing criterion, red CI). `environment`: only the
@@ -131,14 +165,25 @@ export const ReviewVerdict = z.object({
     .describe(
       "With `request_changes`: `pr` (default) when something is wrong with the pull request; `environment` when only your local environment couldn't verify it (broken dependencies, timeouts). CI on the PR's head is the authority for the full suite, so an `environment` verdict isn't sent to the author: you get the CI result instead.",
     ),
+  /**
+   * General, reusable rules for the repository the reviewer found worth remembering, not findings
+   * about this change alone (see `factory-lessons.ts`). The factory keeps them as the project's
+   * lessons, and later builders and reviewers get them in their briefs. Verdicts stored before
+   * lessons existed have none.
+   */
+  lessons: z
+    .array(z.string().min(1).max(LESSON_MAX))
+    .max(LESSONS_PER_VERDICT)
+    .default([])
+    .describe(LESSONS_DESCRIPTION),
 });
 export type ReviewVerdict = z.infer<typeof ReviewVerdict>;
 export type ReviewVerdictInit = z.input<typeof ReviewVerdict>;
 
 /**
  * What a reviewer sends to `factory_submit_review`: a `ReviewVerdict` whose summary has no
- * upper bound, so a long review is never rejected; the tool stores it with
- * `truncateReviewSummary`.
+ * upper bound and whose lessons have no limits, so a review is never rejected over them; the tool
+ * stores them with `truncateReviewSummary` and `cleanLessons`.
  */
 export const ReviewVerdictSubmission = ReviewVerdict.extend({
   summary: z
@@ -147,6 +192,7 @@ export const ReviewVerdictSubmission = ReviewVerdict.extend({
     .describe(
       `What you found, specifically. Up to ${REVIEW_SUMMARY_MAX.toLocaleString("en-US")} characters are stored; anything longer is cut and marked "${REVIEW_SUMMARY_TRUNCATED}".`,
     ),
+  lessons: z.array(z.string()).default([]).describe(LESSONS_DESCRIPTION),
 });
 export type ReviewVerdictSubmission = z.infer<typeof ReviewVerdictSubmission>;
 
@@ -176,6 +222,11 @@ export const FactoryItem = z.object({
   admittedBy: z.enum(["user", "pm"]).nullable().default(null),
   /** The bug's reproduction or the feature's analysis, once the builder reported it. */
   investigation: Investigation.nullable().default(null),
+  /**
+   * A person's approval of the feature's spec before it is built (`FactoryTuning.specApproval`);
+   * null when the spec needed none (approval off, a dark factory, or not a feature).
+   */
+  specApproval: SpecApproval.nullable().default(null),
   issue: GitHubIssueRef.nullable(),
   pr: GitHubPrRef.nullable(),
   builderSessionId: Id.nullable(),
@@ -185,6 +236,22 @@ export const FactoryItem = z.object({
   /** Set when the reviewer had to run on the author's provider. */
   reviewerNote: z.string().nullable(),
   review: ReviewVerdict.nullable(),
+  /**
+   * Why its review's lessons weren't kept: someone the project doesn't trust commented on its
+   * issue or pull request, or GitHub couldn't be read to tell. Null when they were kept, or when
+   * there were none.
+   */
+  lessonsNote: z.string().nullable().default(null),
+  /**
+   * The review's follow-ups, taken from the verdict on record when the pull request merged, each
+   * with the issue that tracks it once filed (by the dark factory, or with "File issue").
+   */
+  followUps: z.array(FactoryFollowUp).default([]),
+  /**
+   * The spot-check of its merge (`factory-spot-checks.ts`): set when it merged and was set aside
+   * for a person's quick look, then what they found. Null when its merge wasn't sampled.
+   */
+  spotCheck: SpotCheck.nullable().default(null),
   checks: z.array(MergeCheck),
   /** Fix rounds after failed merge checks. */
   attempts: z.int().nonnegative(),
@@ -201,6 +268,11 @@ export const FactoryItem = z.object({
   /** Last thing the loop noted about it (waiting on a conflict, merge budget, ...). */
   note: z.string().nullable(),
   mergeSha: z.string().nullable(),
+  /**
+   * How the merge queue merged it (see `MergePath`); null until the factory merges it, and for
+   * a merge a person made on GitHub.
+   */
+  mergePath: MergePath.nullable().default(null),
   /** For revert items: the item whose merge is reverted. */
   revertOf: Id.nullable(),
   /** When the PM was asked to triage it. */
@@ -223,6 +295,19 @@ export const FactoryItem = z.object({
    * once none of them is busy (a turn is never cut off), then empties the list.
    */
   earlierSessionIds: z.array(Id).default([]),
+  /**
+   * Every session that ever worked on the item (builders, reviewers, integrators, earlier
+   * attempts), for its cost (`FactoryItemCost`). The store adds the builder, reviewer and earlier
+   * sessions on every write, so a session cleared from those fields stays here; it only grows.
+   * Items saved before it existed have none (their cost also finds sessions by work key).
+   */
+  sessionIds: z.array(Id).default([]),
+  /**
+   * When spend toward the per-item cap (`FactoryLimits.itemBudget`) starts counting: null counts
+   * from the start. A retry sets it, so retried work gets a fresh allowance; the item's cost
+   * still shows everything it spent.
+   */
+  itemBudgetSince: Timestamp.nullable().default(null),
   /**
    * When the item entered its current pipeline step (`pipelineStep`), for "how long has it been
    * here" on the Factory view. Set on creation and whenever the step changes; null on items
@@ -299,6 +384,27 @@ export const FactoryTuning = z.object({
   /** Model for builders on `builderProvider`; `null` (the default): that provider's default. */
   builderModel: z.string().min(1).nullable().default(null),
   /**
+   * Provider for builders of docs items, so simple, well-scoped work can run on a cheaper model.
+   * `null` (the default): the same as builders (`builderProvider` and `builderModel`). An
+   * unavailable one is skipped for another available provider, as for builders.
+   */
+  docsBuilderProvider: ProviderId.nullable().default(null),
+  /**
+   * Model for docs builders on `docsBuilderProvider`; `null` (the default): that provider's
+   * default. Ignored while `docsBuilderProvider` is null.
+   */
+  docsBuilderModel: z.string().min(1).nullable().default(null),
+  /**
+   * Dark factory: provider for the scout and its area reviewers, long-lived sessions that read a
+   * lot of code each round. `auto` (the default): the project's provider, else the agent role's.
+   * An unavailable one is skipped for another available provider, as for builders. A scout or
+   * area reviewer on another provider or model than the one chosen here is replaced by a fresh
+   * session at its next round.
+   */
+  scoutProvider: z.union([z.literal("auto"), ProviderId]).default("auto"),
+  /** Model for the scout and its area reviewers on `scoutProvider`; `null`: its default. */
+  scoutModel: z.string().min(1).nullable().default(null),
+  /**
    * Provider for the independent reviewer. `auto` (the default): a provider other than the
    * builder's when one is available, which gives the most independent review.
    */
@@ -316,6 +422,28 @@ export const FactoryTuning = z.object({
    * end alone doesn't mean it stopped working.
    */
   idleGraceMin: z.int().positive().default(10),
+  /**
+   * "Learn from reviews": reviewers are asked for general lessons with their verdicts, the factory
+   * keeps them (`FactoryLesson`), and builders and reviewers get them in their briefs. Off: no
+   * lesson is asked for, recorded or briefed; the ones kept stay for when it is on again.
+   */
+  learnFromReviews: z.boolean().default(true),
+  /**
+   * "Approve specs before building" (software factory only): a feature stops after Analyze until
+   * a person approves its spec or asks for changes, so a misunderstood request costs a short spec,
+   * not a build and a review. A dark factory never waits on a person, so it skips the step. Off
+   * (the default): the builder implements its spec at once. Turning it off releases the specs
+   * still waiting.
+   */
+  specApproval: z.boolean().default(false),
+  /**
+   * "Spot-check share of automatic merges" (`factory-spot-checks.ts`): the percentage of automatic
+   * merges set aside for a person's quick look, picked deterministically by work item. Merges of
+   * work let in from an untrusted author or allowed past the size limit are always included. Null
+   * (the default): the mode's share (`spotCheckShare`: 10 in a dark factory, 0 otherwise). 0 turns
+   * spot-checks off. Nothing ever waits on a spot-check.
+   */
+  spotCheckPercent: SpotCheckPercent.nullable().default(null),
 });
 export type FactoryTuning = z.infer<typeof FactoryTuning>;
 
@@ -341,6 +469,24 @@ export type FactoryTuningPatch = z.infer<typeof FactoryTuningPatch>;
 export const DiscoveryRun = z.object({ sessionId: Id, area: DiscoveryArea, startedAt: Timestamp });
 export type DiscoveryRun = z.infer<typeof DiscoveryRun>;
 
+/**
+ * A running drain (the kill switch's "Finish current work, then stop", §10.1): the work in flight
+ * when it began carries on to the end of its pipeline, nothing new starts, and once every item of
+ * it has finished the loop stops by itself (the project kill switch turns on). Persisted with the
+ * loop, so a restart keeps draining.
+ */
+export const FactoryDrain = z.object({
+  startedAt: Timestamp,
+  /**
+   * The items in flight when the drain began: building, verifying or watching, and failures the
+   * loop still puts back by itself. Only these may still claim an agent; queued work waits.
+   */
+  itemIds: z.array(Id),
+  /** When the drain gives up and stops everything at once (Stop now); null: no time limit. */
+  deadline: Timestamp.nullable().default(null),
+});
+export type FactoryDrain = z.infer<typeof FactoryDrain>;
+
 /** The persisted loop of one project; resumable after a restart. */
 export const FactoryLoop = z.object({
   projectId: Id,
@@ -364,7 +510,21 @@ export const FactoryLoop = z.object({
   enabledAt: Timestamp.nullable(),
   /** Main-branch commits whose failed checks already became items. */
   seenFailedShas: z.array(z.string()).default([]),
+  /**
+   * Why fast merges are held (`MergePolicy`): CI on the default branch went red, on its head or
+   * after a factory merge. Until CI on the default branch's head is green again, every queued
+   * PR that is behind takes the strict path. Null when fast merges may go ahead.
+   */
+  fastMergeHold: z.string().nullable().default(null),
   tuning: FactoryTuning.prefault({}),
+  /** The drain in progress ("Finish current work, then stop"); null when none runs. */
+  drain: FactoryDrain.nullable().default(null),
+  /**
+   * When the one-time sweep archived the failed factory sessions that earlier versions left
+   * behind after replacing them (issue #411); null until the first tick after the upgrade has
+   * run it. Later failures are archived as they are replaced, or with their finished item.
+   */
+  failedSessionsSweptAt: Timestamp.nullable().default(null),
   /**
    * The last tick that changed the loop. A tick that changes nothing else saves nothing, so
    * this can be older than the last tick (`FactoryStatus.lastTickAt` has that).
@@ -405,6 +565,20 @@ export const FactoryDigest = z.object({
       }),
     )
     .default([]),
+  /**
+   * Failures of its own sessions the factory handled during the day: a reviewer or builder that
+   * couldn't run on its provider (too old, signed out, not installed) or died, restarted
+   * elsewhere. Kept here and as settled inbox items; none of them waits on the user.
+   */
+  handled: z
+    .array(z.object({ title: z.string(), detail: z.string(), inboxItemId: Id }))
+    .default([]),
+  /** Spot-checks people recorded during the day and over the window, and those outstanding. */
+  spotChecks: DigestSpotChecks.prefault({}),
+  /** Lessons the factory learned during the day; each is listed in one digest only. */
+  lessons: z.array(DigestLesson).default([]),
+  /** Review follow-ups the day held for the scout, filed and dropped (#435). */
+  followUps: DigestFollowUps.prefault({}),
   text: z.string(),
   createdAt: Timestamp,
 });
@@ -503,16 +677,76 @@ export type SetAutonomyModeResponse = z.infer<typeof SetAutonomyModeResponse>;
  */
 export const SCOUT_UNAVAILABLE = "scout_unavailable";
 
-/** `POST /api/projects/:id/kill-switch` and `POST /api/factory/kill-switch`. */
-export const KillSwitchRequest = z.object({ on: z.boolean() });
+/**
+ * How the kill switch stops a factory: `now` stops the loop and every factory session at once;
+ * `drain` ("Finish current work, then stop") starts no new work, lets the work in flight finish
+ * its pipeline, then stops by itself (`FactoryDrain`).
+ */
+export const KillSwitchMode = z.enum(["now", "drain"]);
+export type KillSwitchMode = z.infer<typeof KillSwitchMode>;
+
+/** Longest drain time limit (a week), in minutes. */
+export const DRAIN_LIMIT_MAX_MIN = 7 * 24 * 60;
+
+/** Error code of `POST /api/factory/kill-switch` with `mode: "drain"` (400): drains are per project. */
+export const DRAIN_PER_PROJECT = "drain_per_project";
+
+/**
+ * Error code of `POST /api/projects/:id/kill-switch` with `mode: "drain"` when there is nothing
+ * a drain could do (409): the project isn't in a factory mode, or the global kill switch is on
+ * (every factory is stopped already). The message says which.
+ */
+export const DRAIN_UNAVAILABLE = "drain_unavailable";
+
+/** Error code of the scout's tools while the factory drains (409): it files no new work. */
+export const FACTORY_DRAINING = "draining";
+
+/**
+ * `POST /api/projects/:id/kill-switch` and `POST /api/factory/kill-switch`. `on: false` releases
+ * the switch and cancels a drain (Resume). `mode` defaults to `now`, as before it existed; the
+ * global switch only stops now.
+ */
+export const KillSwitchRequest = z.object({
+  on: z.boolean(),
+  mode: KillSwitchMode.default("now"),
+  /**
+   * With `mode: "drain"`: after this many minutes the drain falls back to Stop now. Null or
+   * absent: no time limit.
+   */
+  drainLimitMin: z.int().positive().max(DRAIN_LIMIT_MAX_MIN).nullable().optional(),
+});
 export type KillSwitchRequest = z.infer<typeof KillSwitchRequest>;
+/** What a client sends (`mode` may be left out). */
+export type KillSwitchRequestInit = z.input<typeof KillSwitchRequest>;
 
 export const KillSwitchResponse = z.object({
+  /** Whether the switch is on now (a drain turns it on only once it has finished). */
   on: z.boolean(),
-  /** Sessions stopped by turning the switch on. */
+  /** Sessions stopped by turning the switch on (the scout's while a drain begins). */
   stoppedSessions: z.array(Id),
+  /** A drain is running: the work in flight finishes, then the loop stops. */
+  draining: z.boolean().default(false),
+  /** Items of the drain still in flight. */
+  inFlight: z.int().nonnegative().default(0),
 });
 export type KillSwitchResponse = z.infer<typeof KillSwitchResponse>;
+
+/** A running drain as the factory panel, the Factory view and the PM see it. */
+export const FactoryDrainStatus = z.object({
+  since: Timestamp,
+  /** Items of the drain still in flight ("Draining: N items in flight"). */
+  inFlight: z.int().nonnegative(),
+  /** Items that were in flight when the drain began. */
+  total: z.int().nonnegative(),
+  /** When it falls back to Stop now; null: no time limit. */
+  deadline: Timestamp.nullable(),
+});
+export type FactoryDrainStatus = z.infer<typeof FactoryDrainStatus>;
+
+/** "Draining: 2 items in flight". */
+export function drainText(inFlight: number): string {
+  return `Draining: ${inFlight} item${inFlight === 1 ? "" : "s"} in flight`;
+}
 
 /** A work item as the factory panel and its pipeline diagram show it. */
 export const FactoryWorkItem = z.object({
@@ -534,6 +768,8 @@ export const FactoryWorkItem = z.object({
   trust: WorkTrust.default("trusted"),
   author: z.string().nullable().default(null),
   source: FactoryItemSource,
+  /** Where its spec is in a person's approval (`FactoryItem.specApproval`); null when none. */
+  specApproval: SpecApprovalState.nullable().default(null),
   /** Revise rounds so far. */
   attempts: z.int().nonnegative().default(0),
   reason: z.string().nullable(),
@@ -551,6 +787,11 @@ export const FactoryWorkItem = z.object({
    */
   ownedPr: GitHubPrRef.nullable().default(null),
   /**
+   * It failed for a reason outside its code and the loop still puts it back by itself, so it
+   * doesn't need a person (`factoryNeed`).
+   */
+  recovering: z.boolean().default(false),
+  /**
    * Its merge checks so far: passed (passed or skipped), failed and all recorded; null before
    * any ran.
    */
@@ -562,6 +803,8 @@ export const FactoryWorkItem = z.object({
     })
     .nullable()
     .default(null),
+  /** What it cost so far (all its sessions, all time); null when not computed. */
+  cost: FactoryItemCost.nullable().default(null),
   updatedAt: Timestamp,
 });
 export type FactoryWorkItem = z.infer<typeof FactoryWorkItem>;
@@ -584,6 +827,12 @@ export const FactoryStats = z.object({
   medianMergeMs7d: z.number().nonnegative().nullable().default(null),
   /** How many merges the median is over. */
   merged7d: z.int().nonnegative().default(0),
+  /** Merges in the last 7 days that went in on their own CI while behind (`mergePath: fast`). */
+  fastMerges7d: z.int().nonnegative().default(0),
+  /** Merges in the last 7 days the queue re-tested against the default branch first. */
+  retestedMerges7d: z.int().nonnegative().default(0),
+  /** Fast merges reverted in the last 7 days (CI on the default branch failed after them). */
+  fastReverts7d: z.int().nonnegative().default(0),
 });
 export type FactoryStats = z.infer<typeof FactoryStats>;
 
@@ -639,6 +888,11 @@ export const FactoryStatus = z.object({
   /** The project's switch; `globalKillSwitch` stops every project. */
   killSwitch: z.boolean(),
   globalKillSwitch: z.boolean(),
+  /**
+   * The drain in progress ("Finish current work, then stop"); null when none runs. `loopState` is
+   * `draining` meanwhile, unless the loop is paused.
+   */
+  drain: FactoryDrainStatus.nullable().default(null),
   limits: FactoryLimits,
   tuning: FactoryTuning,
   spendToday: z.object({ tokens: z.int().nonnegative(), usd: z.number().nonnegative() }),
@@ -673,6 +927,13 @@ export const FactoryStatus = z.object({
   /** The dark factory's scout; null in the software factory. */
   scout: ScoutStatus.nullable().default(null),
   visionExists: z.boolean(),
+  /**
+   * The lessons in force (not forgotten), the ones builders and reviewers get in their briefs:
+   * the newest `LESSONS_IN_BRIEF`, last recorded first.
+   */
+  lessons: z.array(FactoryLesson).default([]),
+  /** Spot-checks of automatic merges: the share in force, the figures and the lists. */
+  spotChecks: FactorySpotChecks.prefault({}),
   lastDigest: FactoryDigest.nullable(),
   /**
    * When the loop last ticked (the panel's "last check"), changed or not. After a server
@@ -683,8 +944,23 @@ export const FactoryStatus = z.object({
 export type FactoryStatus = z.infer<typeof FactoryStatus>;
 
 /** `GET /api/projects/:id/factory/items/:itemId`. */
-export const FactoryItemResponse = z.object({ item: FactoryItem });
+export const FactoryItemResponse = z.object({
+  item: FactoryItem,
+  /** What the item cost so far (all its sessions, all time); null when not computed. */
+  cost: FactoryItemCost.nullable().default(null),
+});
 export type FactoryItemResponse = z.infer<typeof FactoryItemResponse>;
+
+/**
+ * `POST /api/projects/:id/factory/items/:itemId/spot-check` and `.../spot-check/file-issue`: the
+ * item with what was recorded. The verdict is recorded before the follow-up issue is filed, so
+ * `issueError` says why GitHub didn't take the issue ("File issue" tries again); null otherwise.
+ */
+export const FactorySpotCheckResponse = z.object({
+  item: FactoryItem,
+  issueError: z.string().nullable().default(null),
+});
+export type FactorySpotCheckResponse = z.infer<typeof FactorySpotCheckResponse>;
 
 /**
  * `factory_allow_large_change`: the PM lets an item that failed only the size check merge
@@ -703,4 +979,6 @@ export const FACTORY_EVENT_PAYLOADS = {
   "factory.loop.updated": z.object({ loop: FactoryLoop }),
   "factory.item.updated": z.object({ item: FactoryItem }),
   "factory.digest.created": z.object({ digest: FactoryDigest }),
+  /** A lesson recorded, recorded again (`times`) or forgotten (`removedAt`); an upsert. */
+  "factory.lesson.updated": z.object({ lesson: FactoryLesson }),
 } as const;

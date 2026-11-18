@@ -6,6 +6,7 @@ import {
   type ItemDelta,
   OUTPUT_PREVIEW_CHARS,
   type SessionSnapshot,
+  type TurnKind,
   type TurnStatus,
   type Usage,
 } from "@codeden/contracts";
@@ -19,6 +20,8 @@ export interface TurnState {
   error: ErrorInfo | null;
   /** Set when the conversation can be forked through this turn ("Fork from here", §9). */
   forkPoint?: string | null;
+  /** `compact` for a compaction ("Compact now"); absent or null: a work turn. */
+  kind?: TurnKind | null;
 }
 
 export interface ThreadState {
@@ -53,6 +56,11 @@ export interface TranscriptState {
   usage: Usage | null;
   title: string | null;
   model: string | null;
+  /**
+   * Root-thread turns before the earliest loaded one, still only on the server: a long session
+   * opens at its latest turns and loads earlier ones on demand (0 when it is all here).
+   */
+  earlierTurns: number;
 }
 
 export function emptyTranscript(sessionId: string): TranscriptState {
@@ -66,6 +74,7 @@ export function emptyTranscript(sessionId: string): TranscriptState {
     usage: null,
     title: null,
     model: null,
+    earlierTurns: 0,
   };
 }
 
@@ -76,6 +85,7 @@ export function transcriptFromSnapshot(snap: SessionSnapshot): TranscriptState {
   state.rootThreadId = snap.session.rootThreadId;
   state.title = snap.session.title;
   state.model = snap.session.model;
+  state.earlierTurns = snap.earlierTurns;
   for (const t of snap.threads) {
     state.threads[t.id] = {
       id: t.id,
@@ -227,6 +237,7 @@ export function applyAgentEvent(
         startedAt: ts,
         completedAt: null,
         error: null,
+        kind: event.kind ?? null,
       };
       if (!state.rootThreadId) state.rootThreadId = event.threadId;
       break;
@@ -249,6 +260,7 @@ export function applyAgentEvent(
         completedAt: ts,
         error: event.type === "turn.failed" ? event.error : (turn?.error ?? null),
         forkPoint: event.forkPoint ?? null,
+        kind: turn?.kind ?? null,
       };
       for (const [id, entry] of Object.entries(state.items)) {
         if (entry.turnId === event.turnId && entry.item.status === "in_progress") {

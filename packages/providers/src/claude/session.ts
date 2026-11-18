@@ -23,6 +23,8 @@ import { explicitModel } from "../util/model";
 import { str, toJson } from "../util/text";
 import { policyHook, type ShellState } from "./hook";
 import { ClaudeEventMapper } from "./mapper";
+import { ClaudeMcpConfig } from "./mcp-config";
+import { McpStatusRefresher } from "./mcp-refresh";
 import { claudeNotesDirs } from "./notes-dirs";
 import { buildQueryOptions, claudeEffort, toSdkUserMessage } from "./options";
 import { ClaudePolicy, permissionModeFor } from "./permissions";
@@ -42,6 +44,9 @@ type InterruptibleQuery = {
     cancelQueued?: boolean;
   }): Promise<{ still_queued: string[]; cancelled?: string[] } | undefined>;
 };
+
+/** Claude Code's built-in command that compacts the conversation. */
+const COMPACT_COMMAND = "/compact";
 
 export interface ClaudeSessionConfig {
   executable: ResolvedCommand;
@@ -93,6 +98,13 @@ export class ClaudeSession implements ProviderSession {
   private readonly steered = new Set<string>();
   /** The subscription's usage windows, read when a query starts and after each turn. */
   private readonly planUsage = new PlanUsageReader();
+  /** The session's MCP servers as a private file for `--mcp-config`, removed on close. */
+  private readonly mcpConfig: ClaudeMcpConfig;
+  /** Reads the MCP servers' live state after init and after each turn. */
+  private readonly mcpStatus = new McpStatusRefresher({
+    read: () => this.q?.mcpServerStatus(),
+    report: (list) => this.mapper.reportMcpServers(list),
+  });
 
   constructor(
     private readonly opts: SessionOptions,
@@ -116,6 +128,8 @@ export class ClaudeSession implements ProviderSession {
         extraRoots: opts.additionalDirectories,
         ...(opts.ownBranch ? { ownBranch: opts.ownBranch } : {}),
         ...(opts.codedenHome ? { codedenHome: opts.codedenHome } : {}),
+        ...(opts.artifactsDir ? { artifactsDir: opts.artifactsDir } : {}),
+        ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
         notesRoots:
           config.notesRoots ?? claudeNotesDirs({ cwd: opts.cwd, ...claudeHomes(opts.env) }),
       },
@@ -123,6 +137,7 @@ export class ClaudeSession implements ProviderSession {
     );
     this.planMode = opts.planMode;
     this.policy.setPlanning(opts.planMode);
+    this.mcpConfig = new ClaudeMcpConfig(opts);
     this.mapper.start(opts.resumeToken);
     this.ensureQuery();
   }
@@ -195,6 +210,21 @@ export class ClaudeSession implements ProviderSession {
     prompts.push(message);
   }
 
+  /**
+   * Compact the conversation now: Claude Code's built-in `/compact`, sent as a turn of its own
+   * with no user message in the transcript. Its notices come from the CLI's `compacting` status
+   * and `compact_boundary` (or a failed `compact_result`).
+   */
+  async compact(): Promise<void> {
+    if (this.closed) throw new ProviderSessionError("closed", "Session is closed");
+    if (this.mapper.turnId)
+      throw new ProviderSessionError("turn_running", "A turn is already running");
+    const prompts = this.ensureQuery();
+    this.steered.clear();
+    this.mapper.beginCompaction();
+    prompts.push(toSdkUserMessage({ text: COMPACT_COMMAND, attachments: [] }));
+  }
+
   /** Queue input into the running turn; the CLI folds it in at the next tool boundary. */
   async steer(input: UserInput): Promise<void> {
     const turnId = this.mapper.turnId;
@@ -238,6 +268,7 @@ export class ClaudeSession implements ProviderSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.mcpStatus.stop();
     this.broker.cancelAll();
     this.mapper.closeAll();
     this.prompts?.close();
@@ -246,6 +277,7 @@ export class ClaudeSession implements ProviderSession {
     } catch {
       this.abort?.abort();
     }
+    this.mcpConfig.remove();
     this.events.close();
   }
 
@@ -322,20 +354,27 @@ export class ClaudeSession implements ProviderSession {
     const prompts = new AsyncQueue<SDKUserMessage>();
     const abort = new AbortController();
     const preToolUse = policyHook(this.policy, this.shell);
-    const q = this.config.query({
-      prompt: prompts,
-      options: buildQueryOptions({
-        session: { ...this.opts, autonomy: this.autonomy, planMode: this.planMode },
-        executable: this.config.executable,
-        canUseTool: this.canUseTool,
-        hooks: { PreToolUse: [{ hooks: [preToolUse] }] },
-        abortController: abort,
-        resume: this.resumeToken(),
-        stderr: (data) => {
-          this.stderrTail = (this.stderrTail + data).slice(-4000);
-        },
-      }),
-    });
+    let q: Query;
+    try {
+      q = this.config.query({
+        prompt: prompts,
+        options: buildQueryOptions({
+          session: { ...this.opts, autonomy: this.autonomy, planMode: this.planMode },
+          executable: this.config.executable,
+          canUseTool: this.canUseTool,
+          hooks: { PreToolUse: [{ hooks: [preToolUse] }] },
+          abortController: abort,
+          resume: this.resumeToken(),
+          mcpConfigFile: this.mcpConfig.file(),
+          stderr: (data) => {
+            this.stderrTail = (this.stderrTail + data).slice(-4000);
+          },
+        }),
+      });
+    } catch (error) {
+      this.mcpConfig.remove();
+      throw error;
+    }
     this.q = q;
     this.prompts = prompts;
     this.abort = abort;
@@ -373,6 +412,10 @@ export class ClaudeSession implements ProviderSession {
         const type = str(message, "type");
         if (type === "rate_limit_event") this.planUsage.noteEvent(message);
         if (type === "result") this.reportPlanUsage(q);
+        // Init lists the servers without errors, often while some still connect.
+        if (type === "result" || (type === "system" && str(message, "subtype") === "init")) {
+          this.mcpStatus.refresh();
+        }
       }
     } catch (error) {
       failure = error;

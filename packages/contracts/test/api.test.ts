@@ -1,18 +1,37 @@
 import { describe, expect, it } from "vitest";
 import {
+  ARCHIVED_SESSIONS_DEFAULT_LIMIT,
+  ArchivedSessionsPage,
+  ArchivedSessionsQuery,
   CreateProjectRequest,
+  DismissInboxRequest,
+  DismissInboxResponse,
   defaultSettings,
   ForkSessionRequest,
   ForkSessionResponse,
   HANDOFF_NOTE_MAX,
   HandoffSessionRequest,
   HandoffSessionResponse,
+  INBOX_BULK_MAX,
+  type InboxItem,
+  type InboxItemKind,
+  inboxWaitsOnYou,
   ListSessionsQuery,
   LoginCommandResponse,
   LoginToolId,
+  REVIEW_FOCUS_MAX,
   RefreshModelsResponse,
   ReorderProjectsRequest,
+  RestoreInboxRequest,
+  RestoreInboxResponse,
+  RetryInboxResponse,
+  ReviewSessionRequest,
+  ReviewSessionResponse,
+  SESSION_LOOKUP_MAX,
   SendMessageRequest,
+  SessionSnapshot,
+  SessionSnapshotQuery,
+  SessionTranscriptExport,
   SetupCheck,
   SetupToolId,
   StartSessionRequest,
@@ -22,6 +41,7 @@ import {
   UiServerMessage,
   UpdateProjectRequest,
 } from "../src";
+import { sampleInboxItem, sampleSession } from "./fixtures";
 
 function roundTrip<T>(schema: { parse: (v: unknown) => T }, value: unknown): T {
   const first = schema.parse(value);
@@ -34,10 +54,90 @@ describe("api schemas", () => {
   it("fills start-session defaults", () => {
     const req = roundTrip(StartSessionRequest, { projectId: "p1", input: { text: "hi" } });
     expect(req.role).toBe("agent");
-    expect(req.workspace.mode).toBe("worktree");
+    // No mode: the server picks it from the project (a worktree in a git repository).
+    expect(req.workspace).toEqual({});
     expect(req.startedBy).toEqual({ kind: "user" });
     expect(req.input?.attachments).toEqual([]);
     expect(req.replacesConflict).toBeUndefined();
+  });
+
+  it("round-trips the inbox retry and bulk dismiss (#275)", () => {
+    const res = roundTrip(RetryInboxResponse, { item: sampleInboxItem });
+    expect(res.item.attempts).toBe(1);
+    expect(roundTrip(DismissInboxRequest, { ids: ["a", "b"] }).ids).toEqual(["a", "b"]);
+    expect(DismissInboxRequest.safeParse({ ids: [] }).success).toBe(false);
+    // An older server's answer still reads: no ids, nothing kept.
+    expect(roundTrip(DismissInboxResponse, { dismissed: 2 })).toEqual({
+      dismissed: 2,
+      ids: [],
+      kept: 0,
+    });
+  });
+
+  it("takes ids or a filter for a bulk dismiss, and ids for its undo (#407)", () => {
+    const byFilter = roundTrip(DismissInboxRequest, {
+      filter: { projectId: "p1", kinds: ["run_failed", "message"] },
+      note: "clean-up",
+    });
+    expect(byFilter.filter?.kinds).toEqual(["run_failed", "message"]);
+    expect(roundTrip(DismissInboxRequest, { filter: {} }).filter).toEqual({});
+    // Exactly one of the two.
+    expect(DismissInboxRequest.safeParse({}).success).toBe(false);
+    expect(DismissInboxRequest.safeParse({ ids: ["a"], filter: {} }).success).toBe(false);
+    expect(DismissInboxRequest.safeParse({ filter: { kinds: [] } }).success).toBe(false);
+    expect(DismissInboxRequest.safeParse({ filter: { kinds: ["nope"] } }).success).toBe(false);
+    // The cap.
+    const ids = (n: number) => Array.from({ length: n }, (_, i) => `inbox:${i}`);
+    expect(DismissInboxRequest.safeParse({ ids: ids(INBOX_BULK_MAX) }).success).toBe(true);
+    expect(DismissInboxRequest.safeParse({ ids: ids(INBOX_BULK_MAX + 1) }).success).toBe(false);
+
+    const res = roundTrip(DismissInboxResponse, { dismissed: 2, ids: ["a", "b"], kept: 3 });
+    expect(res).toEqual({ dismissed: 2, ids: ["a", "b"], kept: 3 });
+
+    expect(roundTrip(RestoreInboxRequest, { ids: ["a", "b"] }).ids).toEqual(["a", "b"]);
+    expect(RestoreInboxRequest.safeParse({ ids: [] }).success).toBe(false);
+    expect(RestoreInboxRequest.safeParse({ ids: ids(INBOX_BULK_MAX + 1) }).success).toBe(false);
+    expect(roundTrip(RestoreInboxResponse, { restored: 1, ids: ["a"] })).toEqual({
+      restored: 1,
+      ids: ["a"],
+    });
+  });
+
+  it("holds back from a bulk dismiss only the items that wait on the user (#407)", () => {
+    const item = (kind: InboxItemKind, extra: Partial<InboxItem> = {}) => ({
+      ...sampleInboxItem,
+      kind,
+      priority: "normal" as const,
+      notify: "factory" as const,
+      ...extra,
+    });
+    for (const kind of [
+      "question",
+      "approval",
+      "spec_approval",
+      "setup_change",
+      "conflict",
+      "triage",
+    ] as const) {
+      expect(inboxWaitsOnYou(item(kind)), kind).toBe(true);
+    }
+    for (const kind of [
+      "pr_review",
+      "run_failed",
+      "message",
+      "automation_result",
+      "spot_check",
+      "cleanup_failed",
+    ] as const) {
+      expect(inboxWaitsOnYou(item(kind)), kind).toBe(false);
+      expect(inboxWaitsOnYou(item(kind, { notify: "needs_you" })), kind).toBe(false);
+    }
+    // High priority for a person: a regression, a paused loop, a decision flagged needsHuman.
+    expect(inboxWaitsOnYou(item("run_failed", { priority: "high", notify: "failure" }))).toBe(true);
+    expect(inboxWaitsOnYou(item("message", { priority: "high", notify: "needs_you" }))).toBe(true);
+    // High priority but the factory's own activity, or low priority for a person: notices.
+    expect(inboxWaitsOnYou(item("message", { priority: "high", notify: "factory" }))).toBe(false);
+    expect(inboxWaitsOnYou(item("message", { priority: "low", notify: "needs_you" }))).toBe(false);
   });
 
   it("names the open conflict a start replaces", () => {
@@ -219,6 +319,13 @@ describe("api schemas", () => {
     expect(ForkSessionResponse.safeParse({}).success).toBe(false);
   });
 
+  it("round-trips a session transcript export", () => {
+    const file = { fileName: "fix-login-2026-11-14.md", markdown: "# Fix login\n" };
+    expect(roundTrip(SessionTranscriptExport, file)).toEqual(file);
+    expect(SessionTranscriptExport.safeParse({ fileName: "", markdown: "" }).success).toBe(false);
+    expect(SessionTranscriptExport.safeParse({ fileName: "a.md" }).success).toBe(false);
+  });
+
   it("round-trips handoff requests and responses", () => {
     expect(roundTrip(HandoffSessionRequest, { provider: "codex" })).toEqual({ provider: "codex" });
     const full = roundTrip(HandoffSessionRequest, {
@@ -252,6 +359,38 @@ describe("api schemas", () => {
     expect(HandoffSessionResponse.safeParse({}).success).toBe(false);
   });
 
+  it("round-trips review requests and responses (#356)", () => {
+    expect(roundTrip(ReviewSessionRequest, { provider: "codex" })).toEqual({ provider: "codex" });
+    expect(
+      roundTrip(ReviewSessionRequest, {
+        provider: "claude",
+        model: " opus ",
+        effort: "high",
+        title: " Second look ",
+        focus: "  The migration and its rollback. ",
+      }),
+    ).toEqual({
+      provider: "claude",
+      model: "opus",
+      effort: "high",
+      title: "Second look",
+      focus: "The migration and its rollback.",
+    });
+    expect(
+      roundTrip(ReviewSessionRequest, { provider: "codex", model: null, effort: null }),
+    ).toEqual({ provider: "codex", model: null, effort: null });
+    expect(ReviewSessionRequest.safeParse({}).success).toBe(false);
+    expect(ReviewSessionRequest.safeParse({ provider: "" }).success).toBe(false);
+    expect(ReviewSessionRequest.safeParse({ provider: "codex", focus: " " }).success).toBe(false);
+    expect(
+      ReviewSessionRequest.safeParse({ provider: "codex", focus: "x".repeat(REVIEW_FOCUS_MAX + 1) })
+        .success,
+    ).toBe(false);
+    expect(ReviewSessionRequest.safeParse({ provider: "codex", title: "" }).success).toBe(false);
+    roundTrip(ReviewSessionResponse, { sessionId: "s4" });
+    expect(ReviewSessionResponse.safeParse({}).success).toBe(false);
+  });
+
   it("defaults the handoff summary job on", () => {
     expect(defaultSettings().utilityModel.jobs.handoffSummaries).toBe(true);
   });
@@ -271,10 +410,58 @@ describe("api schemas", () => {
     expect(() => ReorderProjectsRequest.parse({})).toThrow();
   });
 
+  it("pages a project's archived sessions (#323)", () => {
+    expect(ArchivedSessionsQuery.parse({})).toEqual({ limit: ARCHIVED_SESSIONS_DEFAULT_LIMIT });
+    expect(roundTrip(ArchivedSessionsQuery, { cursor: "abc", limit: "20" })).toEqual({
+      cursor: "abc",
+      limit: 20,
+    });
+    expect(() => ArchivedSessionsQuery.parse({ limit: "0" })).toThrow();
+    expect(() => ArchivedSessionsQuery.parse({ limit: "101" })).toThrow();
+    expect(() => ArchivedSessionsQuery.parse({ cursor: "" })).toThrow();
+    const archived = { ...sampleSession, archivedAt: sampleSession.updatedAt };
+    const page = roundTrip(ArchivedSessionsPage, { sessions: [archived], nextCursor: "c1" });
+    expect(page.sessions[0]?.archivedAt).toBe(sampleSession.updatedAt);
+    expect(roundTrip(ArchivedSessionsPage, { sessions: [], nextCursor: null }).nextCursor).toBe(
+      null,
+    );
+  });
+
+  it("pages a session snapshot by root turns", () => {
+    expect(roundTrip(SessionSnapshotQuery, {})).toEqual({});
+    expect(SessionSnapshotQuery.parse({ turns: "20" })).toEqual({ turns: 20 });
+    expect(roundTrip(SessionSnapshotQuery, { turns: 20, before: "u9" })).toEqual({
+      turns: 20,
+      before: "u9",
+    });
+    expect(roundTrip(SessionSnapshotQuery, { turns: 3, item: "i1" })).toEqual({
+      turns: 3,
+      item: "i1",
+    });
+    expect(() => SessionSnapshotQuery.parse({ turns: "0" })).toThrow();
+    expect(() => SessionSnapshotQuery.parse({ before: "u9" })).toThrow();
+    expect(() => SessionSnapshotQuery.parse({ item: "i1" })).toThrow();
+    expect(() => SessionSnapshotQuery.parse({ turns: 5, before: "u9", item: "i1" })).toThrow();
+    const snapshot = {
+      seq: 3,
+      session: sampleSession,
+      threads: [],
+      turns: [],
+      items: [],
+    };
+    // A server from before paging sent no count: it was always the whole session.
+    expect(roundTrip(SessionSnapshot, snapshot).earlierTurns).toBe(0);
+    expect(roundTrip(SessionSnapshot, { ...snapshot, earlierTurns: 12 }).earlierTurns).toBe(12);
+  });
+
   it("coerces query strings", () => {
     expect(ThreadItemsQuery.parse({ before: "10" })).toEqual({ before: 10, limit: 100 });
     expect(ListSessionsQuery.parse({ status: "running,idle" }).status).toEqual(["running", "idle"]);
     expect(() => ListSessionsQuery.parse({ status: "nope" })).toThrow();
+    expect(ListSessionsQuery.parse({ ids: "s-1,s-2" }).ids).toEqual(["s-1", "s-2"]);
+    expect(() => ListSessionsQuery.parse({ ids: "s-1,,s-2" })).toThrow();
+    const tooMany = Array.from({ length: SESSION_LOOKUP_MAX + 1 }, (_, i) => `s-${i}`).join(",");
+    expect(() => ListSessionsQuery.parse({ ids: tooMany })).toThrow();
     expect(SendMessageRequest.parse({ input: { text: "x" } }).whenBusy).toBe("queue");
   });
 

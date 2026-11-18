@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ProjectDetection } from "./api";
 import { Project } from "./entities/project";
+import { ProjectCheck } from "./project-config";
 
 /**
  * Re-detecting a project's git checkout and GitHub remote (§9). A project's kind is first
@@ -11,8 +12,10 @@ import { Project } from "./entities/project";
 /**
  * What a re-detection found:
  * - `unchanged`: nothing new (the message says what is still missing, if anything).
- * - `git_detected`: the folder became a git checkout; its default branch is recorded so
- *   worktrees work. Still no GitHub remote.
+ * - `git_detected`: the folder became a git checkout (`Project.isGitRepo`); its default branch
+ *   is recorded so worktrees work. Still no GitHub remote.
+ * - `git_missing`: a local project's folder isn't a git repository any more
+ *   (`Project.isGitRepo` false): its new sessions run in the project folder.
  * - `github_connected`: a local project gained a GitHub `origin` and is now a `github`
  *   project, or a GitHub project's missing remote is back.
  * - `github_changed`: the GitHub remote moved (another owner or repository, or another URL).
@@ -24,6 +27,7 @@ import { Project } from "./entities/project";
 export const ProjectRefreshOutcome = z.enum([
   "unchanged",
   "git_detected",
+  "git_missing",
   "github_connected",
   "github_changed",
   "github_remote_missing",
@@ -53,3 +57,12 @@ export type RefreshProjectResponse = z.infer<typeof RefreshProjectResponse>;
  */
 export const DisconnectGithubResponse = z.object({ project: Project });
 export type DisconnectGithubResponse = z.infer<typeof DisconnectGithubResponse>;
+
+/**
+ * `GET /api/projects/:id/checks` response: the project's checks (§9 Project checks) as a new
+ * session would freeze them now, read from `.codeden/project.json` in the project's own folder.
+ * Empty when the file is missing, invalid or has none, so the UI offers "Keep going until
+ * checks pass" only when there is something to run.
+ */
+export const ProjectChecksResponse = z.object({ checks: z.array(ProjectCheck) });
+export type ProjectChecksResponse = z.infer<typeof ProjectChecksResponse>;

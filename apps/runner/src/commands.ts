@@ -1,4 +1,10 @@
-import type { RunnerCommand, RunnerCommandResult, RunnerEvent } from "@codeden/contracts";
+import type {
+  McpLinkResponse,
+  RunnerBackendId,
+  RunnerCommand,
+  RunnerCommandResult,
+  RunnerEvent,
+} from "@codeden/contracts";
 import { FORK_POINT_MISSING, type ProviderRegistry, refreshProcessPath } from "@codeden/providers";
 import type { BrowserCommandHandlers } from "./browser";
 import { CommandError } from "./errors";
@@ -9,17 +15,23 @@ import {
   restoreFiles,
 } from "./git/checkpoints";
 import * as gitOps from "./git/ops";
+import { unpushed } from "./git/unpushed";
 import type { Journal } from "./journal";
+import type { McpLinkChannel } from "./mcp/link-upstream";
 import { listPorts } from "./ports";
 import type { ProcessSupervisor } from "./process/supervisor";
 import type { TerminalHost } from "./pty/terminal-host";
 import type { SessionHost } from "./session-host";
+import type { CheckRunner } from "./workspace/checks";
+import type { WorkspaceFsHost } from "./workspace/fs";
 import { removeWithLeftovers, stopWithLeftovers } from "./workspace/leftover-processes";
 import { prepareWorkspace } from "./workspace/worktree";
 
 /** Everything command handlers need; owned by `startRunner`. */
 export interface RunnerCore {
   home: string;
+  /** Where this runner runs, reported in `welcome` (`docs/remote-runners.md` §5). */
+  backend: RunnerBackendId;
   version: string;
   journal: Journal;
   host: SessionHost;
@@ -28,6 +40,10 @@ export interface RunnerCore {
   registry: ProviderRegistry;
   /** `browser.*` handlers over the runner's `BrowserManager` (§12.2). */
   browser: BrowserCommandHandlers;
+  /** `fs.*` and `transfer.*`: workspace files for a server that doesn't share this disk. */
+  files: WorkspaceFsHost;
+  /** `check.*`: a session's project checks (§9 Project checks). */
+  checks: CheckRunner;
   startedAt: string;
   emit: (event: RunnerEvent) => void;
   /** The runner's log (background work such as emptying the worktree trash). */
@@ -35,7 +51,9 @@ export interface RunnerCore {
   isDraining: () => boolean;
   drain: (opts: { reason: string; timeoutMs?: number; exitWhenDrained?: boolean }) => void;
   /** Point the MCP proxy at an upstream; returns the agent-facing proxy URL. */
-  configureMcp: (upstreamUrl: string | null) => string | null;
+  configureMcp: (upstream: { url: string | null; link: boolean }) => string | null;
+  /** An `mcp.response` frame from a server connection, for the proxy's link upstream. */
+  mcpResponse: (from: McpLinkChannel, frame: McpLinkResponse) => void;
   /** Exit the process shortly after the current result is sent. */
   shutdown: () => void;
 }
@@ -57,7 +75,12 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
       core.drain(command);
       return {};
     case "runner.configure":
-      return { mcpProxyUrl: core.configureMcp(command.mcpUpstreamUrl) };
+      return {
+        mcpProxyUrl: core.configureMcp({
+          url: command.mcpUpstreamUrl,
+          link: command.mcpLink ?? false,
+        }),
+      };
     case "runner.shutdown":
       core.shutdown();
       return {};
@@ -118,6 +141,21 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
         );
       }
     }
+    // Only the conversations the server names (from its own record) are looked at or hidden.
+    case "provider.history.list": {
+      const adapter = registry.get(command.providerId);
+      if (!adapter?.capabilities().vendorHistory || !adapter.listVendorHistory) {
+        throw new CommandError("unsupported", `Provider ${command.providerId} has no own history`);
+      }
+      return { entries: await adapter.listVendorHistory(command.resumeTokens) };
+    }
+    case "provider.history.hide": {
+      const adapter = registry.get(command.providerId);
+      if (!adapter?.capabilities().vendorHistory || !adapter.hideVendorHistory) {
+        throw new CommandError("unsupported", `Provider ${command.providerId} has no own history`);
+      }
+      return adapter.hideVendorHistory(command.resumeTokens);
+    }
 
     case "workspace.prepare":
       if (core.isDraining()) throw new CommandError("draining", "Runner is draining");
@@ -146,6 +184,9 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
     case "session.interrupt":
       await host.interrupt(command.sessionId);
       return {};
+    case "session.compact":
+      await host.compact(command.sessionId);
+      return {};
     case "session.respond":
       await host.respond(command);
       return {};
@@ -153,6 +194,7 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
       await host.configure(command);
       return {};
     case "session.stop": {
+      core.checks.cancel(command.sessionId);
       const ctx = { home: core.home, supervisor: core.supervisor, cwds: () => host.cwds() };
       await stopWithLeftovers({ ...ctx, log: core.log }, command.sessionId, async () => {
         await host.stop(command.sessionId);
@@ -176,6 +218,11 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
       await terminals.close(command.ptyId);
       return {};
 
+    case "check.run":
+      return core.checks.run(command);
+    case "check.cancel":
+      return { cancelled: core.checks.cancel(command.sessionId) };
+
     case "git.checkpoint": {
       const cp = await createCheckpoint(command.cwd, command.sessionId, command.index);
       const { index, ref, commit } = cp;
@@ -184,6 +231,8 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
     }
     case "git.status":
       return gitOps.status(command.cwd);
+    case "git.unpushed":
+      return unpushed(command.cwd);
     case "git.diff":
       return gitOps.diff(command);
     case "git.branches":
@@ -217,6 +266,16 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
         supervisor: core.supervisor,
       });
     }
+
+    case "fs.list":
+    case "fs.stat":
+    case "fs.read":
+    case "fs.write":
+    case "transfer.open":
+    case "transfer.read":
+    case "transfer.write":
+    case "transfer.close":
+      return core.files.execute(command);
 
     default: {
       // Only `browser.*` commands reach here (checked by the type below).

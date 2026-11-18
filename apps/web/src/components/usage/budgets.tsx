@@ -2,8 +2,8 @@ import type { BudgetStatus, UsageBudget, UsageSettings } from "@codeden/contract
 import { BellRing, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { NumberField } from "@/components/common/number-field";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -11,7 +11,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { useSnapshotData } from "@/lib/queries";
+import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useBudgets, useSaveUsageSettings, useUsageSettings } from "./api";
 import { money } from "./format";
@@ -79,16 +79,21 @@ export function BudgetsPanel() {
   const budgets = useBudgets();
   const settings = useUsageSettings();
   const save = useSaveUsageSettings();
-  const projects = useSnapshotData((s) => s.projects, []);
+  // Undefined until the snapshot loads: a budget's project isn't "deleted" before then (#400).
+  const projects = useSnapshot().data?.projects;
   const [adding, setAdding] = useState(false);
   const [projectId, setProjectId] = useState("all");
   const [period, setPeriod] = useState<UsageBudget["period"]>("daily");
-  const [limit, setLimit] = useState("25");
-  const [warn, setWarn] = useState("80");
+  const [limit, setLimit] = useState(25);
+  const [warnAtPercent, setWarn] = useState(80);
 
   const current: UsageSettings | undefined = settings.data?.settings;
   const projectName = (id: string | null) =>
-    id ? (projects.find((p) => p.id === id)?.name ?? "Deleted project") : "All projects";
+    !id
+      ? "All projects"
+      : !projects
+        ? "…"
+        : (projects.find((p) => p.id === id)?.name ?? "Deleted project");
 
   const persist = (next: UsageSettings, message: string) =>
     save.mutate(next, {
@@ -98,17 +103,15 @@ export function BudgetsPanel() {
 
   const add = () => {
     if (!current) return;
-    const limitUsd = Number(limit);
-    const warnAtPercent = Math.round(Number(warn));
-    if (!(limitUsd > 0) || !(warnAtPercent >= 1 && warnAtPercent <= 100)) {
-      toast.error("Enter a limit above $0 and an alert level between 1 and 100%");
+    if (!(limit > 0)) {
+      toast.error("Enter a limit above $0");
       return;
     }
     const budget: UsageBudget = {
       id: `budget-${Date.now().toString(36)}`,
       projectId: projectId === "all" ? null : projectId,
       period,
-      limitUsd,
+      limitUsd: limit,
       warnAtPercent,
       enabled: true,
     };
@@ -138,7 +141,7 @@ export function BudgetsPanel() {
         Crossing the alert level or the limit puts an item in your inbox and sends a notification.
         Factory limits enforce the same figures.
       </p>
-      {list.length === 0 && !adding && (
+      {budgets.data && list.length === 0 && !adding && (
         <p className="py-4 text-xs text-muted-foreground">No budgets yet.</p>
       )}
       <div className="divide-y divide-border">
@@ -165,7 +168,7 @@ export function BudgetsPanel() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All projects</SelectItem>
-              {projects.map((p) => (
+              {projects?.map((p) => (
                 <SelectItem key={p.id} value={p.id}>
                   {p.name}
                 </SelectItem>
@@ -181,20 +184,22 @@ export function BudgetsPanel() {
               <SelectItem value="monthly">Per month</SelectItem>
             </SelectContent>
           </Select>
-          <Input
+          <NumberField
             aria-label="Limit in USD"
-            inputMode="decimal"
+            decimal
+            min={0}
             className="h-7"
             value={limit}
-            onChange={(e) => setLimit(e.target.value)}
+            onChange={setLimit}
             placeholder="Limit $"
           />
-          <Input
+          <NumberField
             aria-label="Alert at percent"
-            inputMode="numeric"
+            min={1}
+            max={100}
             className="h-7"
-            value={warn}
-            onChange={(e) => setWarn(e.target.value)}
+            value={warnAtPercent}
+            onChange={setWarn}
             placeholder="Alert %"
           />
           <div className="col-span-2 flex justify-end gap-1 md:col-span-1">

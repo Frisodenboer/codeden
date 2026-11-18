@@ -4,11 +4,16 @@ import {
   FactoryAnalysisReport,
   FactoryFileIssueRequest,
   FactoryLimits,
+  FactorySpecDecisionRequest,
   type Investigation,
   Project,
   pipelineStep,
   ScoutRound,
   ScoutState,
+  SPEC_FEEDBACK_MAX,
+  SpecApproval,
+  type SpecApprovalState,
+  specHeld,
 } from "../src";
 import { sampleProject, ts } from "./fixtures";
 
@@ -65,6 +70,63 @@ describe("factory pipelines (§10.1)", () => {
     expect(pipelineStep({ ...base, stage: "failed" })).toBe("stopped");
   });
 
+  it("keeps a feature at Analyze while its spec waits for a person or is revised", () => {
+    const analyzed = { ...base, type: "feature" as const, investigation: reproduced };
+    const at = (state: SpecApprovalState) => pipelineStep({ ...analyzed, specApproval: { state } });
+    expect(at("pending")).toBe("analyze");
+    expect(at("changes_requested")).toBe("analyze");
+    expect(at("approved")).toBe("implement");
+    expect(pipelineStep({ ...analyzed, specApproval: null })).toBe("implement");
+    expect(specHeld({ specApproval: { state: "pending" } })).toBe(true);
+    expect(specHeld({ specApproval: null })).toBe(false);
+  });
+
+  it("round-trips a spec's approval and validates a person's decision", () => {
+    const pending = SpecApproval.parse({ state: "pending", requestedAt: ts });
+    expect(pending).toEqual({
+      state: "pending",
+      requestedAt: ts,
+      decidedAt: null,
+      by: null,
+      feedback: null,
+      rounds: 0,
+      sentAt: null,
+    });
+    const asked = {
+      ...pending,
+      state: "changes_requested" as const,
+      decidedAt: ts,
+      by: "user" as const,
+      feedback: "Export JSON too",
+      rounds: 1,
+    };
+    expect(SpecApproval.parse(JSON.parse(JSON.stringify(asked)))).toEqual(asked);
+    expect(SpecApproval.safeParse({ ...asked, state: "rejected" }).success).toBe(false);
+    expect(
+      SpecApproval.safeParse({ ...asked, feedback: "x".repeat(SPEC_FEEDBACK_MAX + 1) }).success,
+    ).toBe(false);
+    expect(FactorySpecDecisionRequest.parse({ decision: "approve" })).toEqual({
+      decision: "approve",
+    });
+    expect(
+      FactorySpecDecisionRequest.parse({ decision: "request_changes", feedback: "  Add JSON  " }),
+    ).toEqual({ decision: "request_changes", feedback: "Add JSON" });
+    // The version shown travels with the decision.
+    const versioned = { decision: "request_changes" as const, feedback: "Add JSON", version: ts };
+    expect(FactorySpecDecisionRequest.parse(JSON.parse(JSON.stringify(versioned)))).toEqual(
+      versioned,
+    );
+    // Asking for changes needs to say which.
+    for (const bad of [
+      { decision: "request_changes" },
+      { decision: "request_changes", feedback: "   " },
+      { decision: "reject" },
+      { decision: "approve", version: "yesterday" },
+    ]) {
+      expect(FactorySpecDecisionRequest.safeParse(bad).success).toBe(false);
+    }
+  });
+
   it("validates the builder's and the scout's reports", () => {
     expect(
       FactoryAnalysisReport.safeParse({ decision: "implement", summary: "Missing" }).success,
@@ -96,5 +158,25 @@ describe("factory pipelines (§10.1)", () => {
     });
     expect(ScoutRound.parse(JSON.parse(JSON.stringify(held)))).toEqual(held);
     expect(ScoutRound.safeParse({ ...round, heldMs: -1 }).success).toBe(false);
+  });
+
+  it("keeps the scout's plan and why a round closed early", () => {
+    const round = { id: "r1", phase: "planning", startedAt: ts, sentAt: ts } as const;
+    // Rounds and scouts saved before plans were recorded read as unplanned, with no note.
+    expect(ScoutRound.parse(round).plan).toBeNull();
+    expect(ScoutState.parse({}).lastRoundNote).toBeNull();
+    const plan = {
+      at: ts,
+      lenses: [{ area: "ux", focus: "the task editor" }],
+      pending: ["ux"],
+      next: "End your turn now.",
+    };
+    const planned = ScoutRound.parse({ ...round, plan });
+    expect(ScoutRound.parse(JSON.parse(JSON.stringify(planned)))).toEqual(planned);
+    expect(ScoutRound.safeParse({ ...round, plan: { ...plan, pending: ["nope"] } }).success).toBe(
+      false,
+    );
+    const closed = ScoutState.parse({ lastRoundNote: "Couldn't start area reviewers (ux)." });
+    expect(ScoutState.parse(JSON.parse(JSON.stringify(closed)))).toEqual(closed);
   });
 });

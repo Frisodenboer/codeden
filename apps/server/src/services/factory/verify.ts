@@ -3,16 +3,20 @@ import {
   type FactoryLoop,
   isFactoryMode,
   type Project,
+  type ReviewVerdict,
 } from "@codeden/contracts";
 import { errorMessage } from "../errors";
+import { settleApproval, verdictHead } from "./approval";
 import { codeFiles, evaluateChecks, hasTestResults, sameChecks } from "./checks";
-import { kickCi } from "./ci-kick";
+import { CI_KICK_NUDGE, kickCi } from "./ci-kick";
 import { type FactoryContext, visionOf } from "./context";
 import { handleFailure } from "./failures";
 import type { FactoryPr, PrEvidence } from "./github-port";
+import { inheritedCi } from "./inherited-ci";
+import { stopBeforeAgentTurn } from "./item-budget";
 import { prDecidedOutside, readyForYou } from "./merge";
 import { escalate, failItem, runAudit } from "./outcomes";
-import { isUiFile } from "./policy";
+import { changedPaths, isUiFile, withVisionFile } from "./policy";
 import { joinQueue, leaveQueue } from "./queue";
 import {
   advanceConflicting,
@@ -25,7 +29,8 @@ import {
   worktreeSettled,
 } from "./rebase";
 import { adoptAgentPr } from "./rebuild";
-import { recheckOf } from "./recheck";
+import { recheckCause } from "./recheck";
+import { checkRevert } from "./revert";
 import { ensureReviewer, reviewerStalled } from "./reviewer";
 import { mayAutoMerge } from "./trust";
 
@@ -81,9 +86,17 @@ export async function advanceVerifying(
   }
   // What it changes, for overlap-aware scheduling of the queue (`overlap.ts`).
   ctx.prFiles.set(project.id, pr.ref.number, pr.files);
+  // Work over its spend cap moves on through the steps that start no agent turn (CI, the merge
+  // queue, update-branch, the merge) and stops before one that would (`item-budget.ts`).
+  const beforeAgentTurn = (current: FactoryItem) =>
+    stopBeforeAgentTurn(ctx, project, loop, current);
   // CI that never started is started again (by its agent, or an integrator that takes the PR
   // over when the author's session is gone); its clock waits until that happened.
-  const kicking = await kickCi(ctx, project, item, pr);
+  if (item.nudges[CI_KICK_NUDGE]) {
+    const stopped = await beforeAgentTurn(item);
+    if (stopped) return stopped;
+  }
+  const kicking = await kickCi(ctx, project, loop, item, pr);
   item = ctx.store.item(item.id) ?? item;
 
   const vision = visionOf(project);
@@ -102,16 +115,27 @@ export async function advanceVerifying(
     auditCache.set(headKey, await runAudit(ctx, loop.tuning.auditCommand, worktree));
   }
   const evidence = await gatherEvidence(ctx, project, item, pr, headKey);
-  // CI gets its time from when this head first appeared, not from when verification began.
-  const nudgesFor = (n: FactoryItem["nudges"], reviewed: boolean) =>
-    settleConflict(trackHead(n, pr, now.toISOString()).nudges, pr, reviewed);
-  const head = trackHead(item.nudges, pr, now.toISOString());
-  const recheck = recheckOf({ ...item, nudges: nudgesFor(item.nudges, Boolean(item.review)) });
+  // An exact revert's automated check stands in for the agent review (`revert.ts`).
+  const checked = await checkRevert(ctx, project, item, pr);
+  if (!checked) return loop;
+  item = checked;
+  // CI gets its time from when this head first appeared, not from when verification began. An
+  // approval covers one head: a new head keeps it only with the same change (`approval.ts`).
+  const at = now.toISOString();
+  const nudgesFor = (n: FactoryItem["nudges"], review: ReviewVerdict | null) => {
+    const tracked = settleConflict(trackHead(n, pr, at).nudges, pr, Boolean(review));
+    return settleApproval(n, tracked, pr, review, at);
+  };
+  const head = trackHead(item.nudges, pr, at);
+  const settled = { nudges: nudgesFor(item.nudges, item.review) };
+  // Red CI that fails only what fails on the default branch waits for it (`inherited-ci.ts`).
+  const ciInherited = await inheritedCi(ctx, project, item, pr);
   const { checks, outcome } = evaluateChecks({
     pr,
     issueTitle: item.issue?.title ?? item.title,
     review: item.review,
-    recheck: recheck !== null,
+    approvedHead: verdictHead(settled),
+    recheck: recheckCause(settled),
     reviewer: item.reviewerProvider,
     type: item.type,
     evidence: evidence.screenshots,
@@ -119,17 +143,19 @@ export async function advanceVerifying(
     audit: auditCache.get(headKey) ?? null,
     auditConfigured,
     ciTimedOut: !kicking && now.getTime() - Date.parse(head.since) > ctx.ciGraceMs,
+    ciInherited,
     limits: project.factoryLimits,
     tuning: loop.tuning,
     largeChange: item.largeChange ?? null,
-    areas: vision.parsed.protectedAreas,
+    revert: item.source === "revert",
+    areas: withVisionFile(vision.parsed.protectedAreas, project.visionPath),
     now: now.toISOString(),
   });
   let current = ctx.store.updateItem(item.id, (i) => ({
     ...i,
     pr: pr.ref,
     checks: sameChecks(i.checks, checks) ? i.checks : checks,
-    nudges: nudgesFor(i.nudges, Boolean(i.review)),
+    nudges: nudgesFor(i.nudges, i.review),
   }));
 
   if (outcome === "escalate") return escalate(ctx, loop, current, checks);
@@ -139,13 +165,25 @@ export async function advanceVerifying(
   if (outcome === "pending") {
     // Merge conflicts (another merge came first): the PR's agent rebases, then CI runs again.
     // A review in progress still counts; a new one waits for the rebased head.
-    if (conflicting) return advanceConflicting(ctx, project, loop, current, pr);
+    if (conflicting) {
+      return (
+        (await beforeAgentTurn(current)) ?? advanceConflicting(ctx, project, loop, current, pr)
+      );
+    }
     // The audit is due but cleanup removed the builder's worktree: bring it back first.
     if (auditConfigured && builder?.worktreeRemovedAt && !auditCache.has(headKey)) {
-      return restoreForAudit(ctx, project, loop, current, builder, pr.headSha);
+      return (
+        (await beforeAgentTurn(current)) ??
+        restoreForAudit(ctx, project, loop, current, builder, pr.headSha)
+      );
     }
-    const reviewed = checks.find((c) => c.name === "review")?.state !== "skipped";
-    if (!reviewed) return loop;
+    const review = checks.find((c) => c.name === "review")?.state;
+    if (review === "skipped") return loop;
+    // An approval that covers this head waits on CI alone; any other review takes an agent's turn.
+    if (review !== "pass") {
+      const stopped = await beforeAgentTurn(current);
+      if (stopped) return stopped;
+    }
     current = await ensureReviewer(ctx, project, loop, current, vision.text, pr);
     return reviewerStalled(ctx, project, loop, current);
   }
@@ -179,8 +217,13 @@ async function gatherEvidence(
   pr: FactoryPr,
   headKey: string,
 ): Promise<{ screenshots: boolean | null; testOutput: boolean | null }> {
-  const wantScreens = pr.files.some(isUiFile);
-  const wantTests = codeFiles(pr.files).length > 0 && !hasTestResults(pr.body);
+  // A revert needs neither: its own CI is its evidence (`checks.ts`).
+  const revert = item.source === "revert";
+  // The same paths the checks read (a rename's old path too), or a check would wait for evidence
+  // nobody looks up.
+  const paths = changedPaths(pr);
+  const wantScreens = !revert && paths.some(isUiFile);
+  const wantTests = !revert && codeFiles(paths).length > 0 && !hasTestResults(pr.body);
   if (!wantScreens && !wantTests) return { screenshots: null, testOutput: null };
   let found = evidenceCache.get(headKey);
   if (!found || (wantScreens && !found.screenshots) || (wantTests && !found.testOutput)) {

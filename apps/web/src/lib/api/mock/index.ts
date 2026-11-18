@@ -4,12 +4,20 @@ import {
   type SettingsPatch,
   utf8ByteLength,
 } from "@codeden/contracts";
+import { providerAvailability } from "@/components/composer/model-picker/logic";
 import type { CodeDenClient } from "../client";
+import { ApiRequestError } from "../http";
 import { startAmbient } from "./ambient";
+import { mockArchivedPage } from "./archived";
 import { mockAutomationsApi } from "./automations";
+import { scriptedCompaction } from "./compact";
+import { mockExportSession } from "./export-session";
 import { mockFactoryApi } from "./factory";
+import { startFactoryDemo } from "./factory-demo";
 import { mockFeatureApis } from "./feature-apis";
 import { makeSession } from "./fixtures/helpers";
+import { setupChecks } from "./fixtures/ops";
+import { mockInboxBulkApi } from "./inbox-bulk";
 import { type Script, scriptedTurn, uid } from "./live";
 import { mockOrchestration } from "./orchestration";
 import { mockProjectApi } from "./projects";
@@ -39,7 +47,10 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
   const world = new MockWorld();
   const running = new Map<string, Script>();
   const queue = new MockQueue(world);
-  if (opts.ambient) startAmbient(world);
+  if (opts.ambient) {
+    startAmbient(world);
+    startFactoryDemo(world);
+  }
 
   const runTurn = (sessionId: string, text: string, from?: MessageSender) => {
     const script = scriptedTurn(world, sessionId, { text, ...(from ? { from } : {}) }, () => {
@@ -76,6 +87,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
   const client: CodeDenClient = {
     kind: "mock",
     getSnapshot: () => delay(world.snapshot, 150),
+    // The mock's sessions are short: it always answers with the whole session.
     getSessionSnapshot: (id) => delay(world.sessionSnapshot(id), 120),
     searchTranscripts: (req) => delay(mockSearch(world, req), 150),
     subscribe: (fromSeq, onMessage) => world.subscribe(fromSeq, onMessage),
@@ -96,6 +108,13 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         },
         60,
       ),
+    getSessions: (ids) =>
+      delay(
+        world.snapshot.sessions.filter((s) => ids.includes(s.id)),
+        60,
+      ),
+    listArchivedSessions: (projectId, query) =>
+      delay(mockArchivedPage(world.snapshot.sessions, projectId, query), 80),
     getToolOutput(sessionId, itemId) {
       const item = world.item(sessionId, itemId);
       if (item?.kind !== "tool_call") return Promise.reject(new Error("No such tool call"));
@@ -147,6 +166,19 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         });
       }
       world.updateSession(sessionId, { status: "idle" });
+    },
+    async compactSession(sessionId) {
+      const session = world.snapshot.sessions.find((s) => s.id === sessionId);
+      if (running.has(sessionId) || session?.status === "running") {
+        throw new ApiRequestError(409, "turn_running", "A turn is running: compact once it ends.");
+      }
+      const script = scriptedCompaction(world, sessionId, () => {
+        running.delete(sessionId);
+        const next = queue.shift(sessionId);
+        if (next) runTurn(sessionId, next.input.text);
+      });
+      running.set(sessionId, script.start());
+      return { status: "compacting" as const };
     },
     async respond(sessionId, requestId, response) {
       const script = respond(world, sessionId, requestId, response);
@@ -241,6 +273,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       world.emitDomain({ type: "session.created", sessionId: null, payload: { session } });
       return delay({ sessionId: id }, 200);
     },
+    exportSession: (sessionId) => delay(mockExportSession(world.sessionSnapshot(sessionId)), 150),
     async handoffSession(sessionId, req) {
       const source = world.snapshot.sessions.find((s) => s.id === sessionId);
       if (!source) throw new Error("Session not found");
@@ -287,6 +320,58 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       runTurn(id, brief, "codeden");
       return delay({ sessionId: id }, 400);
     },
+    async reviewSession(sessionId, req) {
+      const source = world.snapshot.sessions.find((s) => s.id === sessionId);
+      if (!source) throw new Error("Session not found");
+      if (running.has(sessionId)) throw new Error("Wait for the running turn to finish");
+      const target = world.snapshot.runner.providers.find((p) => p.id === req.provider);
+      if (!target) throw new Error(`Provider ${req.provider} is not available`);
+      if (!target.capabilities.readOnly) {
+        throw new Error(`${target.displayName} cannot run sessions with read-only permissions`);
+      }
+      const id = uid("s");
+      const project = world.snapshot.projects.find((p) => p.id === source.projectId);
+      const same = target.id === source.provider;
+      const now = new Date().toISOString();
+      const session = makeSession({
+        ...source,
+        id,
+        provider: target.id,
+        model: req.model ?? (same ? source.model : null),
+        effort: req.effort ?? (same ? source.effort : null),
+        autonomy: "read_only",
+        planMode: false,
+        title: req.title ?? `Review: ${source.title ?? source.purpose}`,
+        workKey: `review:${source.id}`,
+        status: "starting",
+        startedBy: { kind: "user" },
+        parentSessionId: null,
+        pr: null,
+        progress: null,
+        result: null,
+        resumeToken: null,
+        archivedAt: null,
+        worktreeRemovedAt: null,
+        branch: `codeden/${id.slice(2, 10)}`,
+        worktreePath: `~/.codeden/wt/${project?.slug ?? "project"}/${id.slice(2, 10)}`,
+        forkedFrom: { sessionId, checkpoint: null, kind: "review" },
+        rootThreadId: `t-${id.slice(2)}`,
+        createdAt: now,
+        updatedAt: now,
+        endedAt: null,
+      });
+      world.emitDomain({ type: "session.created", sessionId: null, payload: { session } });
+      const brief = [
+        `You are an independent reviewer. Review the changes another CodeDen session made, "${source.title ?? source.purpose}". This session is read-only.`,
+        `## The task\n\n${source.purpose}`,
+        req.focus ? `## What to focus on (from the user)\n\n${req.focus}` : "",
+        "## Your review\n\nThe verdict (**Approve** or **Request changes**), then the findings, most severe first.",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      runTurn(id, brief, "codeden");
+      return delay({ sessionId: id }, 400);
+    },
     queue: queue.api({
       running: (sessionId) => running.has(sessionId),
       steer: (sessionId, input) => client.sendMessage(sessionId, input, "steer"),
@@ -328,7 +413,22 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       world.emitDomain({ type: "inbox.updated", sessionId: null, payload: { item: next } });
       return next;
     },
-
+    async retryInbox(itemId) {
+      const item = world.snapshot.inbox.find((i) => i.id === itemId);
+      if (!item) throw new Error("Inbox item not found");
+      const session = world.snapshot.sessions.find((s) => s.id === item.sessionId);
+      // Like the server: a provider that can't run refuses the retry with what fixes it.
+      const availability = providerAvailability(session?.provider ?? "", setupChecks);
+      if (!availability.ready) {
+        throw new ApiRequestError(
+          409,
+          "provider_unavailable",
+          `${availability.detail ?? availability.reason}${availability.command ? `: run \`${availability.command}\`` : ""}`,
+        );
+      }
+      return client.resolveInbox(itemId, { status: "resolved", note: "retry" });
+    },
+    ...mockInboxBulkApi(world),
     ...mockProjectApi(world),
     automations: mockAutomationsApi(world),
     factory: mockFactoryApi(world),

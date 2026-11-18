@@ -2,8 +2,10 @@ import { CircleSlash, OctagonX } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTurnCostText } from "@/components/usage/session-cost";
 import { duration, plural } from "@/lib/format";
+import { checkRunOf } from "@/lib/transcript/checks";
 import type { TimelineRow as Row } from "@/lib/transcript/timeline";
 import { ApprovalCard } from "./cards/approval-card";
+import { CheckRunCard } from "./cards/check-run-card";
 import { NoticeBatchCard, noticeBatchOf } from "./cards/notice-cards";
 import { QuestionCard } from "./cards/question-card";
 import { SharedArtifactCard, sharedArtifactOf } from "./cards/shared-artifact-card";
@@ -11,6 +13,7 @@ import { ErrorCard, NoticeCard, PlanCard, TodoCard } from "./cards/simple-cards"
 import { SubagentCard } from "./cards/subagent-card";
 import { ForkFromHere } from "./fork-from-here";
 import { AssistantMessage, UserMessage } from "./messages";
+import { HookRow } from "./work/hook-row";
 import { WorkGroup } from "./work/work-group";
 
 function Working({ startedAt }: { startedAt: string }) {
@@ -55,7 +58,9 @@ function TurnFooter({
       <div className="h-px flex-1 bg-border/70 term:hidden" />
       {turn.status === "failed" ? (
         <span className="flex items-center gap-1 text-status-failed">
-          <OctagonX className="size-3" /> Turn failed{turn.error ? ` · ${turn.error.message}` : ""}
+          <OctagonX className="size-3" />
+          {turn.kind === "compact" ? "Compaction failed" : "Turn failed"}
+          {turn.error ? ` · ${turn.error.message}` : ""}
         </span>
       ) : turn.status === "interrupted" ? (
         <span className="flex items-center gap-1">
@@ -94,6 +99,8 @@ export function TimelineRowView({
           focusItemId={focusItemId}
         />
       );
+    case "hook":
+      return <HookRow run={row.item} warn />;
     case "working":
       return <Working startedAt={row.turn.startedAt} />;
     case "turn-end":
@@ -116,6 +123,8 @@ export function TimelineRowView({
           if (artifact) return <SharedArtifactCard item={item} artifact={artifact} />;
           const notices = noticeBatchOf(item);
           if (notices) return <NoticeBatchCard notices={notices} />;
+          const checks = checkRunOf(item);
+          if (checks) return <CheckRunCard item={item} data={checks} sessionId={sessionId} />;
           return <NoticeCard item={item} />;
         }
         case "error":

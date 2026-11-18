@@ -5,6 +5,7 @@ import type {
   RunnerCommandResult,
 } from "@codeden/contracts";
 import * as agent from "./agent";
+import * as forms from "./forms";
 import type { BrowserManager } from "./manager";
 import * as pointer from "./pointer";
 
@@ -41,12 +42,8 @@ export function createBrowserCommandHandlers(deps: BrowserCommandDeps): BrowserC
   const handlers: Handlers = {
     "browser.open": async (c) => {
       const session = await manager.open(c.sessionId, c.url, c.relay);
-      const native = session.engine === "native";
-      return {
-        cdpUrl: native ? null : manager.cdpUrl,
-        tabs: session.listTabs(),
-        engine: session.engine,
-      };
+      // No browser exposes a CDP endpoint (§12.2): the runner's Chromium has no debugging port.
+      return { cdpUrl: null, tabs: session.listTabs(), engine: session.engine };
     },
     "browser.handoff": async (c) => {
       const session = await manager.handoff(c.sessionId, c.tabs, c.cookies);
@@ -113,6 +110,8 @@ export function createBrowserCommandHandlers(deps: BrowserCommandDeps): BrowserC
     "browser.press": (c) => agent.press(manager.get(c.sessionId), c.key, c.tabId),
     "browser.mouse": ({ name: _name, sessionId, ...command }) =>
       pointer.mouse(manager.get(sessionId), command),
+    "browser.select": (c) => forms.select(manager.get(c.sessionId), c.ref, c.values, c.tabId),
+    "browser.upload": (c) => forms.upload(manager.get(c.sessionId), c.ref, c.paths, c.tabId),
     "browser.screenshot": (c) =>
       agent.screenshot(manager.get(c.sessionId), c.path, {
         tabId: c.tabId,

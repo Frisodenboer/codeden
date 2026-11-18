@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { StartSessionRequest, StartSessionResponse } from "./api";
+import { CheckRounds } from "./checks";
 import { AutonomyLevel, Id, ReasoningEffort } from "./common";
 import { InboxItemStatus } from "./entities/inbox";
 import { Session } from "./entities/session";
+import { UnpushedWork } from "./execution";
 import { UserInput } from "./input";
 import { ConflictRecord, NoticeTarget } from "./orchestration";
 import { ConflictDecision } from "./work";
@@ -63,8 +65,8 @@ export const ResolveConflictResponse = z.object({
 export type ResolveConflictResponse = z.infer<typeof ResolveConflictResponse>;
 
 /**
- * `PATCH /api/sessions/:id`: change the model, effort, autonomy, plan mode or title
- * mid-session. Model and effort apply on the next turn (a running turn keeps its settings);
+ * `PATCH /api/sessions/:id`: change the model, effort, autonomy, plan mode, the checks loop or
+ * title mid-session. Model and effort apply on the next turn (a running turn keeps its settings);
  * `null` returns to the role default.
  */
 export const UpdateSessionRequest = z
@@ -83,6 +85,13 @@ export const UpdateSessionRequest = z
      * returns the agent to the session's permission level.
      */
     planMode: z.boolean().optional(),
+    /**
+     * Keep going until checks pass (§9 Project checks), from the next turn's end. Only for a
+     * session with frozen checks (`Session.checks`); the commands themselves never change.
+     */
+    untilChecksPass: z.boolean().optional(),
+    /** Automatic rounds for `untilChecksPass`. */
+    checkRounds: CheckRounds.optional(),
     title: z.string().trim().min(1).max(200).optional(),
   })
   .refine(
@@ -91,6 +100,8 @@ export const UpdateSessionRequest = z
       r.effort !== undefined ||
       r.autonomy !== undefined ||
       r.planMode !== undefined ||
+      r.untilChecksPass !== undefined ||
+      r.checkRounds !== undefined ||
       r.title !== undefined,
     { message: "Nothing to change" },
   );
@@ -107,13 +118,21 @@ export const ArchiveSessionRequest = z.object({
 export type ArchiveSessionRequest = z.infer<typeof ArchiveSessionRequest>;
 
 /**
- * What worktree cleanup did: `removed` (`message` notes discarded uncommitted changes);
- * `kept_changes` (uncommitted changes, not forced); `none` (no worktree,
- * or already removed); `failed` (runner unavailable, a file in use; `message` says why).
+ * What worktree cleanup did: `removed` (`message` notes discarded uncommitted changes, or what
+ * was deleted with a container); `kept_changes` (uncommitted changes, not forced; for a session
+ * in a container also unpushed commits or stashes, #337); `none` (no worktree, or already
+ * removed); `failed` (runner unavailable, a file in use, a container that couldn't be checked;
+ * `message` says why).
  */
 export const WorktreeCleanupOutcome = z.object({
   status: z.enum(["removed", "kept_changes", "none", "failed"]),
   message: z.string().nullable(),
+  /**
+   * For a session in a container: what exists only in its clone, as checked before archive
+   * kept or deleted the container (`kept_changes`, or `removed` when forced). Absent when it
+   * wasn't checked.
+   */
+  unpushed: UnpushedWork.optional(),
 });
 export type WorktreeCleanupOutcome = z.infer<typeof WorktreeCleanupOutcome>;
 

@@ -7,12 +7,17 @@ import type {
 } from "@codeden/contracts";
 import { ServiceError } from "../../src/services/errors";
 import type {
+  Commenter,
   CommitChecks,
   FactoryGithub,
   FactoryPr,
   IssueAuthor,
+  MainSince,
   PrEvidence,
 } from "../../src/services/factory/github-port";
+
+/** Main's head before anything merged. */
+const MAIN_START = "main0000000";
 
 /** A pull request in the scripted GitHub. */
 export interface FakePr extends FactoryPr {
@@ -23,6 +28,8 @@ export interface FakePr extends FactoryPr {
   testOutput: boolean;
   /** The default branch's head the PR's branch is based on (behind once main moves). */
   baseSha: string;
+  /** Issues it closes ("Fixes #n"). */
+  linkedIssues?: number[];
 }
 
 /**
@@ -32,15 +39,60 @@ export interface FakePr extends FactoryPr {
 export class FakeFactoryGithub implements FactoryGithub {
   issues: GithubIssue[] = [];
   prs = new Map<number, FakePr>();
-  comments: Array<{ number: number; body: string }> = [];
+  /**
+   * Comments on issues and PRs (one numbering, as on GitHub). Without an `author` it is
+   * CodeDen's own (the `viewer`); a test adds other people's with their login and association.
+   */
+  comments: Array<{
+    number: number;
+    body: string;
+    author?: string;
+    association?: GithubAuthorAssociation;
+  }> = [];
   merges: Array<{ number: number; sha: string | null; title: string }> = [];
   reverts: Array<{ sha: string; prNumber: number }> = [];
   /** CI state per commit sha (default success). */
   commitState = new Map<string, CommitChecks>();
-  main = { sha: "main0000000", checks: "success" as ChecksState, failed: [] as string[] };
+  /** Checks that failed per commit sha (default: `test` when its state is a failure). */
+  commitFailures = new Map<string, string[]>();
+  /**
+   * Revert PR heads that are exactly the inverse of a merge (tree comparison), by head sha: the
+   * merge sha. `revertMerge` adds its own (see `revertsExact`); an agent's revert isn't one.
+   */
+  exactReverts = new Map<string, string>();
+  main = { sha: MAIN_START, checks: "success" as ChecksState, failed: [] as string[] };
+  /**
+   * Commits on main after `MAIN_START`, oldest first, with the files each changed: merges and
+   * `pushMain`. Setting `main.sha` by hand leaves the history unknown (`mainSince` can't list
+   * the files, so the merge queue takes the strict path).
+   */
+  mainCommits: Array<{ sha: string; files: string[] }> = [];
+  /**
+   * Branch protection requires PRs to be up to date: a PR behind main reports the merge state
+   * `behind` (unless the test pins `pr.mergeState`) and GitHub refuses to merge it (405).
+   */
+  requireUpToDate = false;
+  /**
+   * How many reads of each other open PR report `mergeable: "unknown"` after a merge moved main:
+   * GitHub works a PR out against the new base in the background (default 0: at once).
+   */
+  settleReads = 0;
+  /** Reads left per PR number before it reports its mergeability again (`settleReads`). */
+  private unsettled = new Map<number, number>();
+  /**
+   * How many more merges GitHub turns down with "Base branch was modified" (its answer to a
+   * merge sent right after another one, before it caught up).
+   */
+  baseMovedRefusals = 0;
+  /** `mainSince` calls, in order. */
+  compares: number[] = [];
   githubProjects = new Set<string>();
   /** When false, `revertMerge` returns null (main moved on). */
   canRevertViaApi = true;
+  /** CI on the revert PRs `revertMerge` opens. */
+  revertChecks: ChecksState = "success";
+  /** When false, the reverts `revertMerge` opens aren't exact (as if someone pushed to them). */
+  revertsExact = true;
   /** The account CodeDen uses on GitHub (always trusted); null: unknown. */
   viewer: string | null = "codeden";
   /** `update-branch` calls, in order. */
@@ -68,6 +120,19 @@ export class FakeFactoryGithub implements FactoryGithub {
       login: this.issue(projectId, number)?.author ?? null,
       association: this.associations.get(number) ?? "none",
     };
+  }
+
+  /** When false, `commenters` fails (GitHub can't be read). */
+  commentsReadable = true;
+  /** `commenters` calls, in order. */
+  commenterReads: number[] = [];
+
+  async commenters(_projectId: string, number: number): Promise<Commenter[]> {
+    this.commenterReads.push(number);
+    if (!this.commentsReadable) throw new Error("GitHub is having a moment (502)");
+    return this.comments
+      .filter((c) => c.number === number)
+      .map((c) => ({ login: c.author ?? this.viewer, association: c.association ?? "none" }));
   }
 
   /** An issue opened on GitHub by `author` (what the sync would project). */
@@ -105,6 +170,20 @@ export class FakeFactoryGithub implements FactoryGithub {
 
   prRef(_projectId: string, number: number): GitHubPrRef | null {
     return this.prs.get(number)?.ref ?? null;
+  }
+
+  mergedPrClosing(_projectId: string, issueNumber: number): GitHubPrRef | null {
+    const pr = [...this.prs.values()].find(
+      (p) => p.ref.state === "merged" && (p.linkedIssues ?? []).includes(issueNumber),
+    );
+    return pr?.ref ?? null;
+  }
+
+  /** Close an issue on GitHub, as the sync would project it. */
+  closeIssue(number: number, stateReason: GithubIssue["stateReason"] = "completed"): void {
+    const issue = this.issues.find((i) => i.number === number);
+    if (!issue) throw new Error(`no issue ${number}`);
+    Object.assign(issue, { state: "closed", closedAt: new Date().toISOString(), stateReason });
   }
 
   isGithubProject(projectId: string): boolean {
@@ -154,6 +233,8 @@ export class FakeFactoryGithub implements FactoryGithub {
     sessionId: string | null;
     title: string;
     files: string[];
+    /** Old paths of renamed or copied files (GitHub's `previous_filename`); `files` has the new ones. */
+    renamedFrom?: string[];
     additions?: number;
     deletions?: number;
     /** Lines per file; the size check counts these (minus lockfiles) when given. */
@@ -178,6 +259,8 @@ export class FakeFactoryGithub implements FactoryGithub {
       title: opts.title,
       body: opts.body ?? "Fixes the issue\n\n## Test results\n- `pnpm test`: passed",
       headSha: `head${number}`,
+      // What the PR itself changes: kept by update-branch and rebases, changed by a push.
+      diffKey: `diff${number}`,
       headBranch: `codeden/pr-${number}`,
       checks: opts.checks ?? "success",
       failedChecks: opts.checks === "failure" ? ["test"] : [],
@@ -185,6 +268,7 @@ export class FakeFactoryGithub implements FactoryGithub {
       additions: opts.additions ?? 20,
       deletions: opts.deletions ?? 2,
       files: opts.files,
+      ...(opts.renamedFrom ? { renamedFrom: opts.renamedFrom } : {}),
       ...(opts.fileLines ? { fileLines: opts.fileLines } : {}),
       sessionId: opts.sessionId,
       evidence: opts.evidence ?? false,
@@ -195,15 +279,52 @@ export class FakeFactoryGithub implements FactoryGithub {
     return pr;
   }
 
-  /** What a rebase by an agent does: a new head on the current main, without conflicts. */
+  /**
+   * What a rebase by an agent does: a new head on the current main, without conflicts. The PR's
+   * own change stays the same (its `diffKey`) unless the test changes it.
+   */
   rebase(pr: FakePr, headSha: string, checks: ChecksState = "success"): void {
     Object.assign(pr, { headSha, baseSha: this.main.sha, mergeable: "mergeable", checks });
+  }
+
+  /** A push to the PR's branch that changes its code (`files` added): a new head and diff. */
+  push(pr: FakePr, headSha: string, files: string[] = [], checks: ChecksState = "success"): void {
+    Object.assign(pr, {
+      headSha,
+      diffKey: `${pr.diffKey ?? "diff"}+${headSha}`,
+      files: [...new Set([...pr.files, ...files])],
+      checks,
+    });
   }
 
   async behindBy(_projectId: string, number: number): Promise<number> {
     const pr = this.prs.get(number);
     if (!pr) throw new Error(`no PR ${number}`);
     return pr.baseSha === this.main.sha ? 0 : 1;
+  }
+
+  /** Someone else's commit on main that changed `files`. */
+  pushMain(files: string[], sha = `push${this.mainCommits.length + 1}`): string {
+    this.mainCommits.push({ sha, files });
+    this.main.sha = sha;
+    return sha;
+  }
+
+  async mainSince(_projectId: string, number: number): Promise<MainSince> {
+    const pr = this.prs.get(number);
+    if (!pr) throw new Error(`no PR ${number}`);
+    this.compares.push(number);
+    if (pr.baseSha === this.main.sha) return { behind: 0, files: [], complete: true };
+    const shas = [MAIN_START, ...this.mainCommits.map((c) => c.sha)];
+    const from = shas.indexOf(pr.baseSha);
+    const to = shas.indexOf(this.main.sha);
+    if (from < 0 || to <= from) return { behind: 1, files: [], complete: false };
+    const commits = this.mainCommits.slice(from, to);
+    return {
+      behind: commits.length,
+      files: [...new Set(commits.flatMap((c) => c.files))],
+      complete: true,
+    };
   }
 
   async updateBranch(_projectId: string, number: number, expectedHeadSha: string): Promise<void> {
@@ -254,7 +375,23 @@ export class FakeFactoryGithub implements FactoryGithub {
   async prDetails(_projectId: string, number: number): Promise<FactoryPr> {
     const pr = this.prs.get(number);
     if (!pr) throw new Error(`no PR ${number}`);
-    return { ...pr, ref: { ...pr.ref }, files: [...pr.files] };
+    const behind = pr.baseSha !== this.main.sha;
+    const mergeState =
+      pr.mergeState ??
+      (pr.mergeable === "conflicting"
+        ? "dirty"
+        : this.requireUpToDate && behind
+          ? "behind"
+          : "clean");
+    const waits = this.unsettled.get(number) ?? 0;
+    if (waits > 0) this.unsettled.set(number, waits - 1);
+    return {
+      ...pr,
+      ref: { ...pr.ref },
+      files: [...pr.files],
+      mergeState: waits > 0 ? "unknown" : mergeState,
+      mergeable: waits > 0 ? "unknown" : pr.mergeable,
+    };
   }
 
   async evidence(_projectId: string, prNumber: number): Promise<PrEvidence> {
@@ -268,9 +405,24 @@ export class FakeFactoryGithub implements FactoryGithub {
     // Like GitHub: a merge pinned to a head that moved is refused (a 409).
     if (opts.sha && opts.sha !== pr.headSha)
       throw new ServiceError(409, "github_conflict", "Head branch was modified");
+    if (this.requireUpToDate && pr.baseSha !== this.main.sha)
+      // Like GitHub through `toGithubError`: a 405 becomes `github_not_allowed`.
+      throw new ServiceError(409, "github_not_allowed", "Head branch is out of date");
+    if (this.baseMovedRefusals > 0) {
+      this.baseMovedRefusals--;
+      throw new ServiceError(
+        409,
+        "github_not_allowed",
+        "GitHub: Base branch was modified. Review and try the merge again.",
+      );
+    }
+    for (const other of this.prs.values())
+      if (other !== pr && other.ref.state === "open")
+        this.unsettled.set(other.ref.number, this.settleReads);
     pr.ref = { ...pr.ref, state: "merged" };
     const sha = `merge${number}`;
     this.merges.push({ number, sha, title: opts.title });
+    this.mainCommits.push({ sha, files: [...pr.files] });
     this.main.sha = sha;
     return { merged: true, sha };
   }
@@ -279,8 +431,31 @@ export class FakeFactoryGithub implements FactoryGithub {
     return this.commitState.get(sha) ?? "success";
   }
 
+  async failedChecks(_projectId: string, sha: string): Promise<string[]> {
+    const failing = this.commitState.get(sha) === "failure";
+    return this.commitFailures.get(sha) ?? (failing ? ["test"] : []);
+  }
+
+  async revertMatches(_projectId: string, revert: { headSha: string; mergeSha: string }) {
+    return this.exactReverts.get(revert.headSha) === revert.mergeSha;
+  }
+
   async mainHead() {
     return { ...this.main };
+  }
+
+  /**
+   * Main's head at earlier times, oldest first, as a test records them (`at` is when that head
+   * took over). `mainHeadAt` answers with the last one at or before the time asked about, and
+   * with `main` when none is.
+   */
+  mainHistory: Array<{ at: string; sha: string; checks: CommitChecks; failed: string[] }> = [];
+
+  async mainHeadAt(_projectId: string, at: string) {
+    const then = this.mainHistory.filter((h) => Date.parse(h.at) <= Date.parse(at)).at(-1);
+    return then
+      ? { sha: then.sha, checks: then.checks, failed: [...then.failed] }
+      : { ...this.main };
   }
 
   visionCommits: Array<{ path: string; contents: string }> = [];
@@ -298,14 +473,22 @@ export class FakeFactoryGithub implements FactoryGithub {
     return this.visionPr;
   }
 
+  /**
+   * Like the real port: a revert PR with the merged PR's files and no evidence attached, whose
+   * head is exactly the inverse of the merge (`exactReverts`). Its description has no
+   * `## Test results` section, so the merge checks can't lean on one.
+   */
   async revertMerge(_projectId: string, merge: { sha: string; prNumber: number; title: string }) {
     if (!this.canRevertViaApi) return null;
     this.reverts.push({ sha: merge.sha, prNumber: merge.prNumber });
     const pr = this.openPr({
       sessionId: null,
       title: `Revert "${merge.title}"`,
-      files: ["src/app.ts", "test/app.test.ts"],
+      files: this.prs.get(merge.prNumber)?.files ?? ["src/app.ts", "test/app.test.ts"],
+      body: `Reverts #${merge.prNumber} (${merge.sha}).\n\nCI on \`main\` failed after the merge, so the CodeDen factory opened this revert and paused its loop.`,
+      checks: this.revertChecks,
     });
+    if (pr.headSha && this.revertsExact) this.exactReverts.set(pr.headSha, merge.sha);
     return pr.ref;
   }
 }

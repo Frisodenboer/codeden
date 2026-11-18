@@ -6,14 +6,19 @@ import {
   CircleDot,
   Factory,
   GitPullRequest,
+  Lightbulb,
   ShieldAlert,
   X,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { SectionLabel } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
+import { FollowUps } from "@/components/factory/follow-ups";
+import { capText } from "@/components/factory/item-cost";
 import {
   CheckRow,
+  CostValue,
+  EarlierSessions,
   InvestigationCard,
   ItemActions,
   SessionLink,
@@ -25,6 +30,8 @@ import {
   stepLabel,
   TYPE_LABEL,
 } from "@/components/factory/meta";
+import { SpecApprovalCard } from "@/components/factory/spec-approval";
+import { SpotCheckSection } from "@/components/factory/spot-check-section";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useFactoryItem } from "@/lib/factory";
 import { ago } from "@/lib/format";
@@ -89,16 +96,39 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
           ))}
         </ul>
       )}
+      {review.lessons.length > 0 && (
+        <div className="mt-3 text-2xs" data-testid="review-lessons">
+          <p className="flex items-center gap-1.5 font-medium text-muted-foreground">
+            <Lightbulb className="size-3.5" aria-hidden />{" "}
+            {item.lessonsNote ? "Lessons not kept" : "Lessons recorded"}
+          </p>
+          {item.lessonsNote && (
+            <p className="mt-0.5 text-status-waiting" data-testid="review-lessons-note">
+              {item.lessonsNote}
+            </p>
+          )}
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-foreground/85">
+            {review.lessons.map((l) => (
+              <li key={l}>{l}</li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }
 
-/** One factory work item (§10.1): its pipeline, merge checks, the review and its sessions. */
+/**
+ * One factory work item (§10.1): its pipeline, merge checks, the review, its sessions and what
+ * it cost.
+ */
 export function FactoryItemPage({ projectId, itemId }: { projectId: string; itemId: string }) {
   const project = useProject(projectId);
-  const { data: item, error } = useFactoryItem(projectId, itemId);
+  const { data, error } = useFactoryItem(projectId, itemId);
   if (error) return <div className="p-8 text-sm text-muted-foreground">{error.message}</div>;
-  if (!item || !project) return <Skeleton className="m-6 h-64 rounded-xl" />;
+  if (!data || !project) return <Skeleton className="m-6 h-64 rounded-xl" />;
+  const { item, cost } = data;
+  const cap = capText(cost);
   const stage = STAGE_LABEL[item.stage];
   const step = pipelineStep(item);
   const met = new Map(item.review?.criteria.map((c) => [c.criterion, c]) ?? []);
@@ -184,6 +214,8 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
                 </ul>
               </section>
             )}
+            {/* After the spec and its criteria, so you read what you approve before deciding. */}
+            <SpecApprovalCard item={item} projectId={projectId} />
             {item.stage !== "ignored" && (
               <section>
                 <SectionLabel className="mb-2">
@@ -216,6 +248,8 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
                 <Verdict review={item.review} item={item} />
               </section>
             )}
+            <SpotCheckSection item={item} projectId={projectId} />
+            <FollowUps item={item} projectId={projectId} mode={project.autonomyMode} />
           </div>
           <aside className="space-y-3 rounded-xl border border-border bg-card p-4 self-start">
             <ItemActions item={item} projectId={projectId} />
@@ -269,7 +303,12 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
             <Fact label="Reviewer">
               <SessionLink id={item.reviewerSessionId} label={item.reviewerProvider ?? "session"} />
             </Fact>
+            <EarlierSessions item={item} />
             <Fact label="Revise rounds">{item.attempts}</Fact>
+            <Fact label="Cost">
+              <CostValue cost={cost} />
+            </Fact>
+            {cap && <Fact label="Spend cap">{cap}</Fact>}
             {item.mergeSha && (
               <Fact label="Merge commit">
                 <code className="font-mono text-2xs">{item.mergeSha.slice(0, 10)}</code>

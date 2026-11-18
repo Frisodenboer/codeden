@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { AutonomyLevel, Id, ProviderId, Timestamp } from "../common";
+import { AutonomyLevel, Id, ProviderId, ReasoningEffort, Timestamp } from "../common";
+import { ProjectExecution } from "../execution";
 import { AutonomyMode, DEFAULT_VISION_PATH, FactoryLimits } from "../factory";
 
 /**
@@ -23,9 +24,28 @@ const projectBase = {
   slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/),
   /** Absolute path of the main checkout. */
   path: z.string().min(1),
+  /**
+   * The project folder is a git repository (§9). Detected when the project is added and on every
+   * re-detection (server start, after turns in local-only projects, on demand). A folder that
+   * isn't one has no worktrees: its sessions run in the folder itself, and a worktree asked for
+   * is refused when the session is created (`not_a_repo`). Defaults to true so events written
+   * before it existed still parse; the next server start detects it again, and a session start in
+   * a project that check hasn't reached yet waits for its check of the folder.
+   */
+  isGitRepo: z.boolean().default(true),
   defaultBranch: z.string().nullable(),
   /** Overrides the global default provider for new agent sessions. */
   defaultProvider: ProviderId.nullable(),
+  /**
+   * The model new sessions in this project start on when they run on `defaultProvider` (a
+   * provider's model id, custom ids included). Null: Settings > Providers > Agent sessions, else
+   * the provider's own default. Cleared when `defaultProvider` changes without a new model. Read by
+   * the New session draft; PM, factory and automation starts keep their own rules. Defaults to
+   * null so events written before it existed still parse.
+   */
+  defaultModel: z.string().nullable().default(null),
+  /** The reasoning effort that goes with `defaultModel`; null: the model's default. */
+  defaultEffort: ReasoningEffort.nullable().default(null),
   /** Overrides the global default per-session autonomy level (§11.2). */
   autonomy: AutonomyLevel.nullable(),
   /** Project autonomy mode (§10.1). */
@@ -45,6 +65,12 @@ const projectBase = {
    * before the setting existed still parse.
    */
   agentCiEnv: z.boolean().default(true),
+  /**
+   * Where the project's new agent sessions run (`docs/remote-runners.md` §5): `local` worktrees
+   * (the default) or, experimentally, a Docker container per session. Only GitHub projects can
+   * use `docker`. Defaults to `local` so events written before the setting existed still parse.
+   */
+  execution: ProjectExecution.prefault({}),
   /**
    * Pinned projects are listed above the rest (§13). Defaults to false so events written
    * before pinning existed still parse.

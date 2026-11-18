@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type {
   AgentEvent,
   RunnerCommandOf,
@@ -11,7 +12,7 @@ import {
 } from "@codeden/providers";
 import { CommandError } from "./errors";
 import { createCheckpoint, nextCheckpointIndex } from "./git/checkpoints";
-import { isWorkTree } from "./git/exec";
+import { cwdMissing, isWorkTree } from "./git/exec";
 import { agentSessionOptions } from "./session-env";
 
 export { CommandError };
@@ -31,7 +32,15 @@ interface Hosted {
   drainInterrupted: boolean;
   /** A root turn was running when the runner started closing the session. */
   turnCutOff: boolean;
+  /** `compact` asked for a compaction: the next root turn to start is it (`kind: "compact"`). */
+  compactPending?: boolean;
+  /** The root turn compacting the conversation now, if one is. */
+  compactTurnId?: string;
 }
+
+/** A steer during a compaction (the server answers the same when it knows first). */
+const COMPACTING =
+  "The conversation is being compacted, so there is no turn to steer. Send the message instead: it waits in the queue and goes once the compaction ends.";
 
 export interface SessionHostOptions {
   log?: (message: string) => void;
@@ -91,6 +100,9 @@ export class SessionHost {
           (available.length > 0 ? ` (available: ${available.join(", ")})` : ""),
       );
     }
+    // A folder that isn't there (a host path sent to a sandbox, a removed worktree) is named as
+    // such instead of failing later as a provider's `spawn ENOENT`.
+    if (!existsSync(cmd.options.cwd)) throw cwdMissing(cmd.options.cwd);
     this.opening.add(cmd.sessionId);
     let hosted: Hosted;
     try {
@@ -100,11 +112,14 @@ export class SessionHost {
         opened = await adapter.openSession(agentSessionOptions(cmd.options));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        // How the provider classified it (a CLI too old, not signed in): the server keeps new
+        // work off the provider instead of trying it again.
+        const kind = error instanceof ProviderSessionError ? error.kind : undefined;
         this.emit({
           kind: "session.process",
           sessionId: cmd.sessionId,
           state: "crashed",
-          error: { code: "open_failed", message },
+          error: { code: "open_failed", message, ...(kind ? { kind } : {}) },
         });
         throw new CommandError("open_failed", `Could not open the session: ${message}`);
       }
@@ -139,11 +154,15 @@ export class SessionHost {
   async send(cmd: RunnerCommandOf<"session.send">): Promise<void> {
     const hosted = this.get(cmd.sessionId);
     await hosted.checkpointChain;
+    // A message's turn is work, never a compaction.
+    const compactPending = hosted.compactPending;
+    hosted.compactPending = false;
     try {
       await hosted.session.send(cmd.input);
     } catch (error) {
       // The server queues the message behind the running turn instead of failing the session.
       if (error instanceof ProviderSessionError && error.code === "turn_running") {
+        hosted.compactPending = compactPending;
         throw new CommandError("turn_running", error.message);
       }
       throw error;
@@ -151,13 +170,47 @@ export class SessionHost {
   }
 
   async steer(cmd: RunnerCommandOf<"session.steer">): Promise<void> {
-    const { session } = this.get(cmd.sessionId);
+    const hosted = this.get(cmd.sessionId);
+    const { session } = hosted;
     if (!session.steer) throw new CommandError("unsupported", "This provider cannot steer turns");
+    // A compaction has no conversation turn to fold a message into (Codex refuses outright).
+    if (hosted.compactPending || hosted.compactTurnId) {
+      throw new CommandError("compacting", COMPACTING);
+    }
     await session.steer(cmd.input);
   }
 
   async interrupt(sessionId: string): Promise<void> {
     await this.get(sessionId).session.interrupt();
+  }
+
+  /**
+   * Compact the conversation now, as a turn of its own (`capabilities.compact`). The turn it
+   * starts goes out marked `kind: "compact"`, whichever provider runs it.
+   */
+  async compact(sessionId: string): Promise<void> {
+    const hosted = this.get(sessionId);
+    if (!hosted.session.compact) {
+      throw new CommandError("unsupported", "This provider cannot compact a conversation");
+    }
+    await hosted.checkpointChain;
+    hosted.compactPending = true;
+    try {
+      await hosted.session.compact();
+    } catch (error) {
+      // As for a message: the server tells the user a turn is running. Refused before it
+      // started, so the next turn isn't the compaction.
+      if (error instanceof ProviderSessionError && error.code === "turn_running") {
+        hosted.compactPending = false;
+        throw new CommandError("turn_running", error.message);
+      }
+      // After any other failure the provider may have started (and ended) its turn already:
+      // once the pump has seen what it emitted, that turn has taken the mark. No compaction is
+      // coming, so a turn the provider starts on its own later is work, and can be steered.
+      await pumped();
+      hosted.compactPending = false;
+      throw error;
+    }
   }
 
   /**
@@ -304,8 +357,20 @@ export class SessionHost {
     }
   }
 
-  /** A drain-interrupted root turn is reported as cut off by a runner restart. */
+  /**
+   * A drain-interrupted root turn is reported as cut off by a runner restart, and the root turn
+   * a compaction starts is marked as one.
+   */
   private rewrite(hosted: Hosted, event: AgentEvent): AgentEvent {
+    if (
+      hosted.compactPending &&
+      event.type === "turn.started" &&
+      event.threadId === hosted.rootThreadId
+    ) {
+      hosted.compactPending = false;
+      hosted.compactTurnId = event.turnId;
+      return { ...event, kind: "compact" };
+    }
     if (
       hosted.drainInterrupted &&
       event.type === "turn.interrupted" &&
@@ -329,6 +394,7 @@ export class SessionHost {
       event.type === "turn.interrupted"
     ) {
       if (hosted.state !== "closing") hosted.state = "idle";
+      if (hosted.compactTurnId === event.turnId) hosted.compactTurnId = undefined;
       if (hosted.checkpoints) this.checkpoint(sessionId, hosted, event.turnId);
     }
   }
@@ -336,4 +402,12 @@ export class SessionHost {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * Resolves once the pending microtasks have run, so a session's pump has handled every event
+ * its provider had already emitted (the pump's loop never waits on anything else).
+ */
+function pumped(): Promise<void> {
+  return new Promise((r) => setImmediate(r));
 }

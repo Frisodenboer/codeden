@@ -16,6 +16,7 @@ import {
 import { SetupService, type SetupServiceDeps } from "../src/services/setup/setup-service";
 import { execLocate } from "../src/services/setup/tool-lookup";
 import { SettingsStore } from "../src/settings-store";
+import { removeTree } from "./support/remove-tree";
 
 const NOW = Date.parse("2026-11-07T10:00:00.000Z");
 
@@ -141,7 +142,7 @@ beforeEach(() => {
   settings = new SettingsStore(join(dir, "settings.json"));
 });
 
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => removeTree(dir));
 
 const happy: Record<string, Partial<ExecResult>> = {
   "claude --version": { stdout: "2.1.318 (Claude Code)" },
@@ -350,7 +351,12 @@ describe("SetupService", () => {
     expect(signedOut.check).toMatchObject({ state: "missing", installed: true, loggedIn: false });
 
     const old = await run("0.67.0");
-    expect(old.check).toMatchObject({ state: "missing", installed: true, version: "0.67.0" });
+    expect(old.check).toMatchObject({
+      state: "missing",
+      installed: true,
+      version: "0.67.0",
+      message: "Gemini CLI 0.67.0 is too old (needs 0.68.0+)",
+    });
     expect(old.check?.fix).toEqual({
       kind: "upgrade",
       command: "npm install -g @google/gemini-cli@latest",

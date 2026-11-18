@@ -44,6 +44,11 @@ const capabilities: ProviderCapabilities = {
   // CodeDen's policy gates every tool call, so a change applies from the next one.
   liveAutonomy: true,
   readOnly: true,
+  compact: true,
+  // `system/init` and `mcpServerStatus()` report each server's state.
+  mcpStatus: true,
+  // `includeHookEvents`: the settings hooks that ran show as `hook_run` items.
+  hookRuns: true,
 };
 
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];

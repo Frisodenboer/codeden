@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   AutonomyLevel,
   CODEDEN_CREDENTIAL_FILES,
+  CODEDEN_MCP_CONFIG_DIR,
+  INVALID_COPY_SUFFIX,
   ProviderCapabilities,
   SessionOptions,
 } from "../src";
@@ -46,6 +48,19 @@ describe("permission levels (§11.2)", () => {
       "runner/runner.json",
       "remote-access.json",
     ]);
+    // Copies of a damaged file are named with it; the policy guards credential copies by it.
+    expect(INVALID_COPY_SUFFIX).toBe(".invalid-");
+    // Sessions' MCP configs (bearer tokens) sit in the runner's own folder, guarded as a whole.
+    expect(CODEDEN_MCP_CONFIG_DIR).toBe("runner/mcp");
+  });
+
+  it("round-trips the session's own artifacts folder, and leaves it out by default", () => {
+    const base = { sessionId: "s1", role: "agent", cwd: "/repo", autonomy: "auto" } as const;
+    expect(SessionOptions.parse(base).artifactsDir).toBeUndefined();
+    const opts = SessionOptions.parse({ ...base, artifactsDir: "/home/me/.codeden/artifacts/s1" });
+    expect(SessionOptions.parse(JSON.parse(JSON.stringify(opts)))).toEqual(opts);
+    expect(opts.artifactsDir).toBe("/home/me/.codeden/artifacts/s1");
+    expect(SessionOptions.safeParse({ ...base, artifactsDir: "" }).success).toBe(false);
   });
 
   it("treats the readOnly capability as optional", () => {

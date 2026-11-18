@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AgentEvent, Item, MessageSender, UserInput } from "@codeden/contracts";
 import type { ItemCtx } from "../approvals";
+import { CodexMcpStatus } from "./mcp-status";
 import type { ServerNotification } from "./protocol";
 import type { RateLimitSnapshot } from "./protocol/v2";
 import { CodexSubagents } from "./subagents";
@@ -28,6 +29,8 @@ export class CodexEventMapper {
   codexThreadId: string | undefined;
   private readonly root: CodexThreadMapper;
   private readonly subagents: CodexSubagents;
+  /** The live state of the session's MCP servers. */
+  private readonly mcpStatus: CodexMcpStatus;
   /** The latest rate-limit snapshot, for when a reached usage limit lifts. */
   private limits: RateLimitSnapshot | undefined;
   /**
@@ -35,7 +38,8 @@ export class CodexEventMapper {
    * as a user message (with that id as `clientId`). Codex keeps only the text, so the sender
    * would otherwise be lost.
    */
-  private readonly senders = new Map<string, MessageSender>();
+  /** Who sent each message on its way, by `clientUserMessageId`, and the checks round it starts. */
+  private readonly senders = new Map<string, { from: MessageSender; checksRound?: number }>();
 
   constructor(
     sessionId: string,
@@ -43,6 +47,7 @@ export class CodexEventMapper {
     options: CodexEventMapperOptions = {},
   ) {
     this.rootThreadId = `${sessionId}:thread-root`;
+    this.mcpStatus = new CodexMcpStatus(emit);
     const limits = () => this.limits;
     this.subagents = new CodexSubagents({
       sessionId,
@@ -81,16 +86,19 @@ export class CodexEventMapper {
     const id = randomUUID();
     // Bounded: an id whose echo never came (a failed turn/start) is dropped after a while.
     if (this.senders.size >= 50) this.senders.delete(this.senders.keys().next().value as string);
-    this.senders.set(id, input.from);
+    this.senders.set(id, {
+      from: input.from,
+      ...(input.checksRound ? { checksRound: input.checksRound } : {}),
+    });
     return id;
   }
 
   /** A user message with the sender recorded for its `clientId`. */
   private withSender(item: Item, clientId: string | null): Item {
-    const from = clientId ? this.senders.get(clientId) : undefined;
-    if (item.kind !== "user_message" || !clientId || !from) return item;
+    const sender = clientId ? this.senders.get(clientId) : undefined;
+    if (item.kind !== "user_message" || !clientId || !sender) return item;
     this.senders.delete(clientId);
-    return { ...item, input: { ...item.input, from } };
+    return { ...item, input: { ...item.input, ...sender } };
   }
 
   handle(n: ServerNotification): void {
@@ -106,6 +114,13 @@ export class CodexEventMapper {
       return;
     }
     const threadId = (n.params as { threadId?: string | null }).threadId;
+    if (n.method === "mcpServer/startupStatus/updated") {
+      // The session's own thread (or its app-server as a whole): sub-agents' threads don't count.
+      if (!threadId || !this.codexThreadId || threadId === this.codexThreadId) {
+        this.mcpStatus.update(n.params);
+      }
+      return;
+    }
     if (threadId && this.codexThreadId && threadId !== this.codexThreadId) {
       this.subagents.route(threadId, n);
       return;
@@ -124,6 +139,11 @@ export class CodexEventMapper {
       return { threadId: this.rootThreadId, turnId: this.root.turnId ?? turnId };
     }
     return { threadId: this.rootThreadId, turnId };
+  }
+
+  /** True once the session's agent spawned a sub-agent (running or not). */
+  hasSubagents(): boolean {
+    return this.subagents.any();
   }
 
   /** Running sub-agent turns. */

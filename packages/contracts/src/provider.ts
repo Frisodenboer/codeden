@@ -44,6 +44,38 @@ export const ProviderCapabilities = z.object({
    * cannot use `read_only`.
    */
   readOnly: z.boolean().optional(),
+  /**
+   * The provider's own apps list the conversations CodeDen starts as the user's history (Codex:
+   * the Recents of the Codex apps). The adapter hides them as it goes, and the runner's
+   * `provider.history.*` commands find and hide the ones already listed (`./provider-history`).
+   * False or absent: the provider's apps don't list them, or CodeDen can't hide them.
+   */
+  vendorHistory: z.boolean().optional(),
+  /**
+   * The provider runs with no sign-in, API key or file from this machine, so a sandbox's runner
+   * can host it (the Fake provider). Until provider credentials can be delivered into sandboxes
+   * (`docs/remote-runners.md` §14), only such providers run in a `docker` project's sessions.
+   * False or absent: it needs credentials.
+   */
+  credentialFree: z.boolean().optional(),
+  /**
+   * The conversation can be compacted on demand (`ProviderSession.compact`, the runner's
+   * `session.compact`): the provider summarizes its history to free up context, as a turn of its
+   * own. False or absent: only the provider's own automatic compaction runs.
+   */
+  compact: z.boolean().optional(),
+  /**
+   * The provider reports each MCP server's live state while the session runs (connected,
+   * starting, failed, needs sign-in, disabled) as `session.updated.mcpServers`. False or absent:
+   * only the configured servers are known (What's loaded lists them from config, §12.4).
+   */
+  mcpStatus: z.boolean().optional(),
+  /**
+   * The provider reports the hooks from the user's own settings that ran in a turn (event,
+   * outcome, exit code, output) as `hook_run` items (§12.4). False or absent: hook runs stay out
+   * of sight.
+   */
+  hookRuns: z.boolean().optional(),
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilities>;
 
@@ -107,6 +139,12 @@ export const ProviderIssue = z.object({
       command: z.string(),
     })
     .optional(),
+  /**
+   * For `version_unsupported`: the oldest version CodeDen runs at all. Set when sessions can't
+   * open on the installed version, so the provider counts as unavailable; absent when the version
+   * is only older than the one CodeDen was tested with and still runs.
+   */
+  minVersion: z.string().optional(),
 });
 export type ProviderIssue = z.infer<typeof ProviderIssue>;
 
@@ -164,6 +202,23 @@ export const CODEDEN_CREDENTIAL_FILES = [
   "remote-access.json",
 ] as const;
 
+/**
+ * Marks the copy CodeDen keeps of a data-folder file it could not read before resetting it to
+ * defaults: `<file>.invalid-<timestamp>`, next to the file. A copy of a credential file holds the
+ * same secrets, so `<credential file>.invalid-*` is guarded like the file itself (§11.2).
+ */
+export const INVALID_COPY_SUFFIX = ".invalid-";
+
+/**
+ * Where the runner keeps each session's private MCP config, relative to CodeDen's data directory
+ * (§15): one owner-only folder per session (`<dir>/session-<id>-<random>/`) with its MCP servers,
+ * bearer token included, for providers that read them from a file instead of a command line
+ * (Claude Code's `--mcp-config <file>`). Removed when the session ends. Another session's token
+ * would let an agent call CodeDen as that session's role, so everything in this folder is guarded
+ * like `CODEDEN_CREDENTIAL_FILES` (§11.2).
+ */
+export const CODEDEN_MCP_CONFIG_DIR = "runner/mcp";
+
 /** Options for `ProviderAdapter.openSession`. */
 export const SessionOptions = z.object({
   /** CodeDen session id. */
@@ -215,6 +270,12 @@ export const SessionOptions = z.object({
    * the agent's commands resolves to it.
    */
   codedenHome: z.string().min(1).optional(),
+  /**
+   * The session's own artifacts folder in CodeDen's home (`<home>/artifacts/<session id>`, §6):
+   * its screenshots and pasted images. Reading there runs freely, as in its own worktree; writing,
+   * deleting, and anything else in the home still ask at every level (§11.2).
+   */
+  artifactsDir: z.string().min(1).optional(),
 });
 export type SessionOptions = z.infer<typeof SessionOptions>;
 export type SessionOptionsInit = z.input<typeof SessionOptions>;

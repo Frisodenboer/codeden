@@ -41,6 +41,28 @@ const GithubLogin = z
   .pipe(z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/, "Not a GitHub login"));
 
 /**
+ * How the merge queue (§10.1) handles a queued PR that is behind the default branch:
+ * - `fast` (default): merge it on its own green CI whenever GitHub can merge it (GitHub reports
+ *   conflicts, and CI on the default branch is watched after every merge). It takes the strict
+ *   path only when it and the commits it is missing both changed dependency files (lockfiles,
+ *   manifests such as `package.json`, workspace files) or both changed migrations, while CI on
+ *   the default branch is red, or when branch protection wants it up to date.
+ * - `strict`: always bring it up to date with the default branch (GitHub's update-branch), wait
+ *   for CI on the new head, then merge; one PR at a time.
+ */
+export const MergePolicy = z.enum(["fast", "strict"]);
+export type MergePolicy = z.infer<typeof MergePolicy>;
+
+/**
+ * How the merge queue merged a PR (`FactoryItem.mergePath`):
+ * - `current`: it was already up to date with the default branch when it merged;
+ * - `fast`: it was behind and merged on its own CI;
+ * - `retested`: the queue brought it up to date, and it merged after CI ran on the new head.
+ */
+export const MergePath = z.enum(["current", "fast", "retested"]);
+export type MergePath = z.infer<typeof MergePath>;
+
+/**
  * Limits and policy of the software and dark factory, enforced by the server (never left to
  * agent judgement).
  */
@@ -51,6 +73,19 @@ export const FactoryLimits = z.object({
   maxMergesPerDay: z.int().nonnegative().default(5),
   /** Daily spend budget; either or both may be set. */
   dailyBudget: z
+    .object({
+      tokens: z.int().positive().optional(),
+      usd: z.number().positive().optional(),
+    })
+    .prefault({}),
+  /**
+   * Optional spend cap per work item; either or both may be set, neither (the default) is no
+   * cap. It counts every session that worked on the item since it was last retried
+   * (`FactoryItem.itemBudgetSince`). An item that reaches it has its running sessions stopped and
+   * fails for a person to look at (`stuck`); a retry gives it a fresh allowance. Saved limits
+   * from before it existed read as no cap.
+   */
+  itemBudget: z
     .object({
       tokens: z.int().positive().optional(),
       usd: z.number().positive().optional(),
@@ -74,6 +109,11 @@ export const FactoryLimits = z.object({
    */
   autoMerge: z.boolean().default(false),
   /**
+   * With auto-merge on, how a queued PR that is behind the default branch merges (see
+   * `MergePolicy`). Saved limits from before it existed read as `fast`.
+   */
+  mergePolicy: MergePolicy.default("fast"),
+  /**
    * GitHub logins whose issues the factory takes on by itself. The account CodeDen uses on
    * GitHub is always trusted. Issues from anyone else (on a public repository: anyone at all)
    * are listed as ignored and only taken on when you, or the PM at your request, let one in.
@@ -82,7 +122,11 @@ export const FactoryLimits = z.object({
 });
 export type FactoryLimits = z.infer<typeof FactoryLimits>;
 
-/** State of a project's factory loop. */
+/**
+ * State of a project's factory loop. `draining`: the kill switch's "Finish current work, then
+ * stop" is running (`FactoryLoop.drain`): no new work starts, the work in flight carries on to the
+ * end of its pipeline, then the loop stops by itself.
+ */
 export const FactoryLoopState = z.enum([
   "idle",
   "discovering",
@@ -90,5 +134,6 @@ export const FactoryLoopState = z.enum([
   "verifying",
   "paused",
   "stopped",
+  "draining",
 ]);
 export type FactoryLoopState = z.infer<typeof FactoryLoopState>;

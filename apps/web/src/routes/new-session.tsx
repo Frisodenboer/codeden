@@ -8,7 +8,7 @@ import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { resolveDraftChoice } from "@/lib/new-session";
-import { useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { useProject, useProjectChecks, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
@@ -25,7 +25,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     (s) => s.settings.autonomy.default,
     "auto",
   );
-  const agentProvider = useSnapshotData((s) => s.settings.providers.agent.provider, null);
+  // Settings → Providers → Agent sessions: provider, model and effort.
+  const agent = useSnapshotData((s) => s.settings.providers.agent, null);
   const draft = useNewSessionStore((s) => getNewSessionDraft(s, projectId));
   const { setChoice, setWorkKey } = useNewSessionStore.getState();
   const resolved = useMemo(
@@ -33,12 +34,13 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       resolveDraftChoice(draft.choice, {
         providers,
         project,
-        agentProvider,
+        agent,
         defaultAutonomy,
       }),
-    [draft.choice, providers, project, agentProvider, defaultAutonomy],
+    [draft.choice, providers, project, agent, defaultAutonomy],
   );
   const start = useStartDraft(projectId, resolved, draft.workKey);
+  const checks = useProjectChecks(projectId);
 
   // Open ready to type, like a session.
   useEffect(() => useComposerStore.getState().focus(), []);
@@ -62,8 +64,10 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <EmptyState icon={<MessageSquareDashed />} title="New session" className="flex-1">
-          Describe the task. The agent works in its own worktree and branch. Nothing is created
-          until you send.
+          {resolved.workspace === "repo_root"
+            ? "Describe the task. The agent works in the project folder itself: it isn't a git repository, so there is no worktree."
+            : "Describe the task. The agent works in its own worktree and branch."}{" "}
+          Nothing is created until you send.
         </EmptyState>
       </div>
       {start.conflict && (
@@ -86,6 +90,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             providers={providers}
             choice={draft.choice}
             resolved={resolved}
+            checks={checks}
+            projectPath={project.path}
             onChange={(choice) => setChoice(projectId, choice)}
           />
         }

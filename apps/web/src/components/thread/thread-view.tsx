@@ -6,12 +6,14 @@ import { EmptyState } from "@/components/common/bits";
 import { SessionComposer } from "@/components/composer/composer";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
-import { useSession, useSnapshotData, useTranscript } from "@/lib/queries";
+import { useEarlierTurns, useSessionLookup, useSnapshotData, useTranscript } from "@/lib/queries";
+import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
 import { useComposerStore } from "@/stores/composer";
 import { useNewSessionStore } from "@/stores/new-session";
 import { FirstMessage } from "./first-message";
+import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
 import { ThreadHeader } from "./thread-header";
 import { Transcript } from "./transcript";
@@ -108,10 +110,14 @@ export function ThreadView({
   empty?: React.ReactNode;
   focusItemId?: string;
 }) {
-  const session = useSession(sessionId);
-  const { transcript, isLoading, error } = useTranscript(sessionId);
+  // An older archived session isn't in the snapshot: it is fetched by id.
+  const { session, loading } = useSessionLookup(sessionId);
+  // The latest turns, reaching back to the item it opens at; earlier ones load on scroll.
+  const { transcript, isLoading, error } = useTranscript(sessionId, { item: focusItemId });
+  const earlier = useEarlierTurns(sessionId);
   const threadId = transcript?.rootThreadId ?? session?.rootThreadId ?? null;
   const running = Boolean(transcript && threadId && activeTurn(transcript, threadId));
+  const checking = Boolean(transcript && threadId && checksRunning(transcript, threadId));
   const followups = useMemo(
     () => (transcript && threadId ? latestFollowups(transcript, threadId) : null),
     [transcript, threadId],
@@ -132,6 +138,14 @@ export function ThreadView({
         </div>
       );
     }
+    if (loading) {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="h-12 shrink-0 border-b border-border" />
+          <TranscriptSkeleton />
+        </div>
+      );
+    }
     return (
       <EmptyState icon={<Sparkles />} title="Session not found" className="flex-1">
         It may have been archived.
@@ -142,6 +156,7 @@ export function ThreadView({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <ThreadHeader session={session} running={running} />
+      <McpNotice session={session} />
       {error ? (
         <EmptyState icon={<Sparkles />} title="Couldn't load this session" className="flex-1">
           {error.message}
@@ -152,6 +167,7 @@ export function ThreadView({
           threadId={threadId}
           sessionId={sessionId}
           focusItemId={focusItemId}
+          earlier={earlier}
         />
       ) : firstMessage ? (
         <FirstMessage input={firstMessage} status={session.status} />
@@ -163,7 +179,7 @@ export function ThreadView({
         <div className="flex min-h-0 flex-1 flex-col">{empty}</div>
       )}
       <QueuedMessages session={session} running={running} />
-      <SessionComposer session={session} running={running} />
+      <SessionComposer session={session} running={running} checking={checking} />
       {followups && !running && <FollowupChips sessionId={sessionId} suggestions={followups} />}
       {/* Breathing room below the prompt box, so it sits higher on wide screens (not on phones). */}
       <div aria-hidden className="hidden h-[20vh] shrink-0 md:block" />

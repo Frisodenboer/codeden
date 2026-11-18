@@ -1,17 +1,27 @@
-import type {
-  InboxCounts,
-  InboxItem,
-  JsonValue,
-  ListInboxQuery,
-  ResolveInboxRequest,
-  RuntimeResponse,
-  Session,
+import {
+  type DismissInboxResponse,
+  INBOX_ACT_NOTIFY,
+  INBOX_ANSWER_KINDS,
+  INBOX_BULK_MAX,
+  type InboxCounts,
+  type InboxDismissFilter,
+  type InboxItem,
+  type InboxItemKind,
+  type InboxSettlement,
+  inboxAttempts,
+  inboxWaitsOnYou,
+  type JsonValue,
+  type ListInboxQuery,
+  type ResolveInboxRequest,
+  type RestoreInboxResponse,
+  type RuntimeResponse,
+  type Session,
 } from "@codeden/contracts";
-import { and, desc, eq, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, inArray, not, type SQL, sql } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { rowToInbox } from "../db/rows";
 import { inboxItems } from "../db/schema";
-import { runFailedInbox } from "../events/reducer/items";
+import { openRunFailed, runFailedAgain, runFailedInbox } from "../events/reducer/items";
 import type { EventStore } from "../events/store";
 import { badRequest, notFound } from "./errors";
 
@@ -31,15 +41,17 @@ export class InboxService {
   ) {}
 
   list(query: ListInboxQuery = {}): InboxItem[] {
-    const conditions: SQL[] = [eq(inboxItems.status, query.status ?? "open")];
-    if (query.projectId) conditions.push(eq(inboxItems.projectId, query.projectId));
-    if (query.sessionId) conditions.push(eq(inboxItems.sessionId, query.sessionId));
+    return this.newest(matching(query), 1000);
+  }
+
+  /** The newest `limit` items `where` matches. */
+  private newest(where: SQL | undefined, limit: number): InboxItem[] {
     return this.db
       .select()
       .from(inboxItems)
-      .where(and(...conditions))
+      .where(where)
       .orderBy(desc(inboxItems.createdAt))
-      .limit(1000)
+      .limit(limit)
       .all()
       .map(rowToInbox);
   }
@@ -125,25 +137,135 @@ export class InboxService {
     }
   }
 
-  /** Raise a `run_failed` item for a session that could not start or crashed. */
-  raiseRunFailed(session: Session, key: string, message: string): void {
+  /**
+   * Raise a `run_failed` item for a session that could not start or crashed. One item per run:
+   * a session whose earlier failure is still open updates that item in place (attempts, latest
+   * error) instead of getting a second one. An item of the same key that was closed opens again
+   * and counts on, so the new failure still gets its own notice (`deriveNotices`).
+   */
+  raiseRunFailed(session: Session, key: string, message: string): InboxItem {
+    const now = new Date().toISOString();
+    const open = openRunFailed(this.list({ sessionId: session.id }));
+    if (open) return this.put(runFailedAgain(open, message, now));
     const id = `inbox:${session.id}:${key}`;
-    const existing = this.db.select().from(inboxItems).where(eq(inboxItems.id, id)).get();
-    const item = runFailedInbox(
-      session,
-      id,
-      message,
-      session.rootThreadId,
-      new Date().toISOString(),
-    );
-    this.store.append([
-      {
-        type: existing ? "inbox.updated" : "inbox.created",
-        sessionId: session.id,
-        payload: { item },
-      },
-    ]);
+    const fresh = runFailedInbox(session, id, message, session.rootThreadId, now);
+    const closed = this.find(id);
+    return this.put(closed ? { ...fresh, attempts: inboxAttempts(closed) + 1 } : fresh);
   }
+
+  /**
+   * Dismiss open items at once (the inbox's bulk clean-up), given by id or by the list's
+   * filters, in one transaction. Items that wait on the user (`inboxWaitsOnYou`) are left and
+   * counted as `kept`; the rest are closed like a hand dismissal (`inbox.updated`), with
+   * `{ bulk: true }` so `restoreMany` can undo it.
+   */
+  dismissMany(
+    scope: { ids: readonly string[] } | { filter: InboxDismissFilter },
+    note?: string,
+  ): DismissInboxResponse {
+    const now = new Date().toISOString();
+    const resolution: JsonValue = note ? { bulk: true, note } : { bulk: true };
+    const { items, kept } = "ids" in scope ? this.byIds(scope.ids) : this.byFilter(scope.filter);
+    const closed = items.map((item) => closedItem(item, "dismissed", resolution, now));
+    this.appendUpdates(closed);
+    return { dismissed: closed.length, ids: closed.map((i) => i.id), kept };
+  }
+
+  /** The open items among `ids` a bulk dismiss closes, and how many it keeps as waiting on you. */
+  private byIds(ids: readonly string[]): BulkScope {
+    const open = [...new Set(ids)]
+      .slice(0, INBOX_BULK_MAX)
+      .map((id) => this.find(id))
+      .filter((item): item is InboxItem => item?.status === "open");
+    const items = open.filter((item) => !inboxWaitsOnYou(item));
+    return { items, kept: open.length - items.length };
+  }
+
+  /**
+   * The newest open items `filter` matches that a bulk dismiss closes (at most
+   * {@link INBOX_BULK_MAX}), and how many matching items it keeps as waiting on you. Both run in
+   * SQL, so items that wait on the user don't take slots under the cap and crowd out older
+   * notices (#433).
+   */
+  private byFilter(filter: InboxDismissFilter): BulkScope {
+    const scope = matching(filter);
+    const waits = waitsOnYou();
+    const items = this.newest(and(scope, not(waits)), INBOX_BULK_MAX);
+    const row = this.db.select({ n: count() }).from(inboxItems).where(and(scope, waits)).get();
+    return { items, kept: row?.n ?? 0 };
+  }
+
+  /**
+   * Undo a bulk dismiss: reopen the given items a bulk dismiss closed, in one transaction. One
+   * since re-raised, settled or dismissed by hand is left as it is, so exactly the dismissed set
+   * comes back.
+   */
+  restoreMany(ids: readonly string[]): RestoreInboxResponse {
+    const now = new Date().toISOString();
+    const reopened: InboxItem[] = [];
+    for (const id of new Set(ids)) {
+      const item = this.find(id);
+      if (item?.status !== "dismissed" || !bulkDismissed(item) || inboxWaitsOnYou(item)) continue;
+      reopened.push({
+        ...item,
+        status: "open",
+        resolution: null,
+        resolvedAt: null,
+        updatedAt: now,
+      });
+    }
+    this.appendUpdates(reopened);
+    return { restored: reopened.length, ids: reopened.map((i) => i.id) };
+  }
+
+  /** Append `inbox.updated` for each item, all in one batch. */
+  private appendUpdates(items: InboxItem[]): void {
+    if (items.length === 0) return;
+    this.store.append(
+      items.map((item) => ({
+        type: "inbox.updated" as const,
+        sessionId: item.sessionId,
+        payload: { item },
+      })),
+    );
+  }
+
+  /** Close an open item CodeDen settled by itself, with a short note on why (`InboxSettlement`). */
+  settle(item: InboxItem, settlement: InboxSettlement): InboxItem {
+    return this.close(item, "resolved", settlement);
+  }
+}
+
+/** What a bulk dismiss covers: the open items it closes, and how many it keeps. */
+interface BulkScope {
+  items: InboxItem[];
+  kept: number;
+}
+
+/**
+ * Items with `query`'s status (open when not given), project and session, of one of `kinds` when
+ * given. Every condition runs in SQL, before any limit, so older matching items aren't crowded
+ * out by newer items that don't match.
+ */
+function matching(query: ListInboxQuery & { kinds?: readonly InboxItemKind[] }): SQL | undefined {
+  const conditions: SQL[] = [eq(inboxItems.status, query.status ?? "open")];
+  if (query.projectId) conditions.push(eq(inboxItems.projectId, query.projectId));
+  if (query.sessionId) conditions.push(eq(inboxItems.sessionId, query.sessionId));
+  if (query.kinds) conditions.push(inArray(inboxItems.kind, [...query.kinds]));
+  return and(...conditions);
+}
+
+/** `inboxWaitsOnYou` in SQL: a kind that needs an answer, or high priority a person acts on. */
+function waitsOnYou(): SQL {
+  const answer = inArray(inboxItems.kind, [...INBOX_ANSWER_KINDS]);
+  const act = inArray(inboxItems.notify, [...INBOX_ACT_NOTIFY]);
+  return sql`(${answer} or (${eq(inboxItems.priority, "high")} and ${act}))`;
+}
+
+/** The item was closed by a bulk dismiss (`dismissMany`), not one at a time. */
+function bulkDismissed(item: InboxItem): boolean {
+  const r = item.resolution;
+  return typeof r === "object" && r !== null && !Array.isArray(r) && r.bulk === true;
 }
 
 /** `item` closed now with `status` and `resolution` (append it as `inbox.updated`). */

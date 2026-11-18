@@ -14,10 +14,12 @@ import {
   listRunnerRecords,
 } from "../events/runner-projection";
 import type { EventStore } from "../events/store";
+import type { McpHandler } from "../mcp/endpoint";
 import { ServiceError } from "../services/errors";
 import { type RunnerPort, type RunnerRouter, runnerPort } from "../services/runner-port";
 import { RunnerClient } from "./client";
 import type { RunnerLaunchConfig, RunnerStartTimeouts } from "./launcher";
+import type { ExecLinkConfig } from "./transport-exec";
 
 /** A runner to drive: its record and how to reach it. */
 export interface RunnerSpec {
@@ -26,10 +28,15 @@ export interface RunnerSpec {
   backend: RunnerBackendId;
   /** The home runner: global work (providers, utility jobs, orchestrator, PMs) goes to it. */
   home?: boolean;
-  /** The runner's data directory, and its lock file (`<dir>/runner/runner.json`). */
+  /**
+   * Reach it through an exec link (`codeden runner-link` started next to it, e.g. with
+   * `docker exec -i`) instead of the loopback WebSocket in its lock file.
+   */
+  link?: ExecLinkConfig;
+  /** The runner's data directory, and its lock file (`<dir>/runner/runner.json`); loopback. */
   dir: string;
   lockFile: string;
-  /** How to start it when none is live; `null` only attaches to a running one. */
+  /** Loopback: how to start it when none is live; `null` only attaches to a running one. */
   launch: RunnerLaunchConfig | null;
   sandboxRef?: string | null;
   projectId?: string | null;
@@ -43,6 +50,11 @@ export interface RunnerHubOptions {
   store: EventStore;
   /** The server's MCP endpoint, pushed to each runner after its handshake (read at `add`). */
   mcpUpstreamUrl?: () => string | undefined;
+  /**
+   * The server's MCP handler (the one `/mcp` uses). A runner whose backend isn't `local`
+   * can't reach the loopback endpoint, so its proxy tunnels over its link to this instead.
+   */
+  mcpLink?: McpHandler;
   /** Any runner's connection changed. */
   onStatus?: () => void;
   /** Ephemeral stream data from any runner (terminal output, browser frames). */
@@ -131,17 +143,21 @@ export class RunnerHub implements RunnerRouter {
           return describeRunner({ ...record, runnerId }, true);
         };
     const log = this.opts.log;
+    // Decided by the server's record, never by what the runner reports (§11).
+    const mcpOverLink = record.backend !== "local";
     const client: RunnerClient = new RunnerClient({
       recordId: spec.id,
       describe,
       // Only the home runner, next to the server, is trusted; any other may be a sandbox's.
       untrusted: !record.home,
+      link: spec.link,
       home: spec.dir,
       lockFile: spec.lockFile,
       db: this.opts.db,
       store: this.opts.store,
       launch: spec.launch,
-      mcpUpstreamUrl: this.opts.mcpUpstreamUrl?.(),
+      mcpUpstreamUrl: mcpOverLink ? undefined : this.opts.mcpUpstreamUrl?.(),
+      mcpLink: mcpOverLink ? this.opts.mcpLink : undefined,
       startTimeouts: spec.startTimeouts,
       drainTimeoutMs: this.opts.drainTimeoutMs,
       requestTimeoutFloorMs: this.opts.requestTimeoutFloorMs,
@@ -150,7 +166,11 @@ export class RunnerHub implements RunnerRouter {
       onReady: (runnerId) => this.opts.onReady?.(runnerId),
       log: log && ((message) => log(record.home ? message : `[${spec.id}] ${message}`)),
     });
-    this.entries.set(spec.id, { spec, client, port: runnerPort(() => client, describe) });
+    // Any runner but the home runner may be a sandbox's, on another disk (§10).
+    const remote = record.home
+      ? undefined
+      : () => ({ platform: client.hostInfo?.platform, backend: client.hostInfo?.backend });
+    this.entries.set(spec.id, { spec, client, port: runnerPort(() => client, describe, remote) });
     return client;
   }
 
@@ -243,6 +263,7 @@ function unavailablePort(record: RunnerRecord): RunnerPort {
   const name = describeRunner(record, true);
   return {
     describe: () => name,
+    remote: () => ({ backend: record.backend }),
     isConnected: () => false,
     runnerId: () => record.runnerId,
     providers: () => [],

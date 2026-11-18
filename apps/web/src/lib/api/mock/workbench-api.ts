@@ -24,6 +24,17 @@ import type { MockWorld } from "./world";
 const delay = <T>(value: T, ms = 120): Promise<T> =>
   new Promise((resolve) => setTimeout(() => resolve(structuredClone(value)), ms));
 
+/** Providers whose (mock) history was hidden in this page load. */
+const hiddenHistory = new Set<string>();
+
+/**
+ * Open the mock UI with `?mock-update` to see the update banner and Settings > About as a
+ * packaged install with a newer release out (read once per page load, so it survives navigation).
+ */
+const mockUpdate =
+  typeof window !== "undefined" && /[?&]mock-update\b/.test(window.location.search);
+const [major = 0, minor = 0, patch = 0] = CODEDEN_VERSION.split(".").map((n) => Number(n) || 0);
+
 const artifacts: Record<string, () => string> = {
   "art-ci-shot": ciFailureShot,
   "art-contrast": contrastComparison,
@@ -39,6 +50,8 @@ type WorkbenchApi = Pick<
   | "auth"
   | "loginCommand"
   | "refreshModels"
+  | "getProviderHistory"
+  | "hideProviderHistory"
   | "getClaudeSdkStatus"
   | "installClaudeSdk"
   | "completeSetup"
@@ -71,8 +84,10 @@ type WorkbenchApi = Pick<
   | "listSlashCommands"
   | "searchProjectMentions"
   | "listProjectSlashCommands"
+  | "listProjectChecks"
   | "openTerminal"
   | "artifactUrl"
+  | "remoteImageUrl"
 >;
 
 /** Setup, workbench and agent-configuration parts of the mock client. */
@@ -135,14 +150,14 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     getUpdates: () =>
       delay({
         current: CODEDEN_VERSION,
-        latest: CODEDEN_VERSION,
-        updateAvailable: false,
+        latest: mockUpdate ? `${major}.${minor}.${patch + 1}` : CODEDEN_VERSION,
+        updateAvailable: mockUpdate,
         enabled: true,
         mode: "notify" as const,
         checkedAt: new Date().toISOString(),
         error: null,
         command: "npm i -g codeden@latest",
-        source: "source" as const,
+        source: mockUpdate ? ("packaged" as const) : ("source" as const),
         state: "idle" as const,
         target: null,
         progress: null,
@@ -159,6 +174,31 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
       world.snapshot.runner.providers.some((p) => p.id === providerId)
         ? delay({ providers: world.snapshot.runner.providers }, 700)
         : Promise.reject(new Error(`No provider "${providerId}" is loaded`)),
+    // Three reviewer threads the vendor's app still lists, until they are hidden.
+    getProviderHistory: (providerId) =>
+      delay(
+        {
+          providerId,
+          recorded: 5,
+          entries: hiddenHistory.has(providerId)
+            ? []
+            : [1, 2, 3].map((n) => ({
+                resumeToken: `mock-thread-${n}`,
+                preview: `You are the independent reviewer of pull request #${40 + n}.`,
+                updatedAt: new Date(Date.now() - n * 3_600_000).toISOString(),
+                sessionId: `mock-review-${n}`,
+                sessionTitle: `Review PR #${40 + n}`,
+              })),
+        },
+        500,
+      ),
+    hideProviderHistory: (providerId) => {
+      const hidden = hiddenHistory.has(providerId)
+        ? []
+        : ["mock-thread-1", "mock-thread-2", "mock-thread-3"];
+      hiddenHistory.add(providerId);
+      return delay({ providerId, hidden, missing: [], failed: [] }, 700);
+    },
     updates: mockUpdatesApi(),
     network: mockNetworkApi(),
     auth: mockAuthApi(),
@@ -194,6 +234,16 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
         scope,
         files: scope.kind === "uncommitted" ? [] : scoped,
         turns,
+        // A comparison starts from the other session's latest checkpoint, a few minutes old.
+        ...(scope.kind === "compare"
+          ? {
+              against: {
+                sessionId: scope.sessionId,
+                index: 1,
+                at: new Date(Date.now() - 4 * 60_000).toISOString(),
+              },
+            }
+          : {}),
       };
       return delay(result, 150);
     },
@@ -324,7 +374,11 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     listSlashCommands: () => delay(slashCommands, 20),
     searchProjectMentions: (_projectId, query) => delay(mentionHits(query), 40),
     listProjectSlashCommands: () => delay(slashCommands, 20),
+    listProjectChecks: () =>
+      delay([{ command: "pnpm typecheck" }, { command: "pnpm test", timeoutSec: 900 }], 20),
     openTerminal: (opts) => mockTerminal(opts),
     artifactUrl: (id) => artifacts[id]?.() ?? generatedIllustration(id.length),
+    // No server to fetch through in mock mode (dev only): the image loads directly.
+    remoteImageUrl: (url) => delay(url),
   };
 }

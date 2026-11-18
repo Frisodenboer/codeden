@@ -8,24 +8,31 @@ import {
   type UserInput,
   type WorkspaceRequest,
 } from "@codeden/contracts";
+import type { SandboxService } from "../../execution/sandboxes";
 import { codedenSystemPrompt, MCP_SERVER_NAME } from "../../mcp/prompt";
 import type { McpTokenStore } from "../../mcp/tokens";
+import type { ArtifactService } from "../artifacts";
 import { errorMessage, ServiceError } from "../errors";
+import type { GitBroker } from "../git-broker";
 import type { InboxService } from "../inbox-service";
 import type { ProjectService } from "../projects/project-service";
 import {
+  clonesWorkspaces,
   type RunnerDeps,
   type RunnerPort,
   runnerErrorCode,
   runnerForSession,
   runnerUnavailable,
 } from "../runner-port";
+import { type PreparedWorkspace, prepareCloneWorkspace } from "./clone-workspace";
 import { slugWords } from "./conflicts";
 import type { ForkStart } from "./fork";
 import { withHandoffBrief } from "./handoff";
 import { ownBranch } from "./own-branch";
 import type { SessionRepo } from "./repo";
-import { setupFailureNote, withSetupNote } from "./setup-failure";
+import { withSetupNote } from "./setup-failure";
+import { seenSetups, settleSetup } from "./setup-gate";
+import { setUnanswered, unansweredCode } from "./unanswered-start";
 
 export interface LauncherDeps extends RunnerDeps {
   repo: SessionRepo;
@@ -36,6 +43,11 @@ export interface LauncherDeps extends RunnerDeps {
    * credential files in it (`SessionOptions.codedenHome`, §15).
    */
   home: string;
+  /**
+   * Where each session's artifacts live: its folder is sent with it, so the agent may read its
+   * own screenshots without asking (`SessionOptions.artifactsDir`, §11.2).
+   */
+  artifacts?: Pick<ArtifactService, "sessionDir">;
   /** `<home>/wt`: worktrees live in `wt/<project>/<session>` (§6). */
   worktreesDir: string;
   /** `<home>/orchestrator`: the orchestrator's working directory (§8.1). */
@@ -45,6 +57,10 @@ export interface LauncherDeps extends RunnerDeps {
   log?: (message: string) => void;
   /** How long to wait for the runner before failing a start. */
   connectTimeoutMs?: number;
+  /** Clone URLs and brokered credentials for runners that don't share this disk (§9). */
+  git?: GitBroker;
+  /** Sandboxes for projects whose sessions run in containers (`docs/remote-runners.md` §8). */
+  sandboxes?: Pick<SandboxService, "wants" | "place" | "release">;
 }
 
 /**
@@ -66,17 +82,6 @@ export interface LaunchOptions {
   fork?: LaunchFork;
 }
 
-interface PreparedWorkspace {
-  cwd: string;
-  worktreePath: string | null;
-  branch: string | null;
-  baseBranch: string | null;
-  /** Why the requested workspace could not be used, when CodeDen fell back. */
-  fallback: string | null;
-  /** A failed setup command, told to the agent with its first input. */
-  setupNote: string | null;
-}
-
 const PREPARE_TIMEOUT_MS = 10 * 60_000;
 const START_TIMEOUT_MS = 60_000;
 /**
@@ -94,25 +99,55 @@ const NOTHING_RUNS = new Set(["open_failed", "unknown_provider"]);
 export class SessionLauncher {
   constructor(private readonly deps: LauncherDeps) {}
 
-  /** Start a new session in the background: failures mark it failed (see `start`). */
+  /**
+   * Start a new session in the background: failures mark it failed (see `start`). A start the
+   * runner didn't answer is recorded as such (`unanswered-start.ts`): the session may still open.
+   */
   async launch(sessionId: string, opts: LaunchOptions): Promise<void> {
     try {
       await this.start(sessionId, opts);
     } catch (error) {
+      const code = unansweredCode(error);
+      if (code) setUnanswered(this.deps.repo, sessionId, { code, at: new Date().toISOString() });
       this.fail(sessionId, "start", error);
     }
   }
 
   /**
-   * Prepare the session's workspace, record it on the session, then open the provider session.
-   * Throws on failure; nothing reaches the provider when the workspace could not be prepared.
+   * Start a session: in a project whose sessions run in containers, it gets its own first
+   * (`docs/remote-runners.md` §8). A start that fails after that removes the container again
+   * and forgets it, so the next message starts over in a new one rather than anywhere else.
    */
   private async start(sessionId: string, opts: LaunchOptions): Promise<void> {
+    this.keepWorkspaceStart(sessionId, opts);
+    const session = this.deps.repo.get(sessionId);
+    const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
+    const sandboxes = this.deps.sandboxes;
+    if (!project || !sandboxes?.wants(session, project, { fork: opts.fork !== undefined })) {
+      return this.startOn(session, project, opts);
+    }
+    const home = this.deps.runner.providers().find((p) => p.id === session.provider);
+    const runnerId = await sandboxes.place(session, project, home);
+    const placed = this.deps.repo.update(sessionId, (s) => ({ ...s, runnerId }));
+    try {
+      await this.startOn(placed, project, opts);
+    } catch (error) {
+      await sandboxes.release(this.deps.repo.get(sessionId), { force: true }).catch(() => null);
+      this.deps.repo.update(sessionId, (s) => ({ ...s, runnerId: null }));
+      throw error;
+    }
+  }
+
+  /**
+   * Prepare the session's workspace on its runner, record it on the session, then open the
+   * provider session. Throws on failure; nothing reaches the provider when the workspace could
+   * not be prepared.
+   */
+  private async startOn(session: Session, project: Project | null, opts: LaunchOptions) {
     const { repo } = this.deps;
-    const session = repo.get(sessionId);
+    const sessionId = session.id;
     const runner = runnerForSession(this.deps, sessionId);
     await this.requireRunner(runner);
-    const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
     const ws = await this.prepareWorkspace(runner, session, project, opts.workspace, opts.fork);
     repo.update(sessionId, (s) => ({
       ...s,
@@ -121,14 +156,13 @@ export class SessionLauncher {
       branch: ws.branch,
       baseBranch: ws.baseBranch,
     }));
-    if (ws.fallback) {
-      const fallback = ws.fallback;
-      repo.setStartMeta(sessionId, (m) => ({
-        ...defaultMeta(opts.workspace),
-        ...m,
-        workspaceFallback: fallback,
-      }));
-    }
+    // Prepared: later starts open the session where it now is.
+    repo.setStartMeta(sessionId, (m) => ({
+      ...defaultMeta(opts.workspace),
+      ...m,
+      workspaceStart: null,
+      ...(ws.fallback ? { workspaceFallback: ws.fallback } : {}),
+    }));
     const brief = this.pendingBrief(sessionId);
     const input = brief ? withHandoffBrief(brief, opts.input) : opts.input;
     const result = await this.open(
@@ -153,15 +187,25 @@ export class SessionLauncher {
 
   /**
    * Re-open a session the runner no longer hosts (runner restart, stopped session) through the
-   * provider's resume token, optionally starting a turn. Throws on failure. A fork whose
-   * worktree was never made (its first start failed) gets it made now, as at its first start:
-   * it never runs anywhere else. A handoff whose brief no start delivered yet (§9) sends it now,
-   * ahead of `input`.
+   * provider's resume token, optionally starting a turn. Throws on failure. A session whose
+   * workspace was never prepared (its first start failed) gets it prepared now, as at its first
+   * start: a fork its worktree, any other session the workspace it asked for. It never runs in
+   * the project folder in its place. A handoff whose brief no start delivered yet (§9) sends it
+   * now, ahead of `input`.
    */
   async resume(session: Session, input?: UserInput): Promise<void> {
-    const forkStart = this.pendingForkStart(session);
-    if (forkStart) {
-      await this.start(session.id, { ...forkStart, ...(input ? { input } : {}) });
+    const unprepared = this.pendingForkStart(session) ?? this.pendingWorkspaceStart(session);
+    if (unprepared) {
+      await this.start(session.id, { ...unprepared, ...(input ? { input } : {}) });
+      return;
+    }
+    // A container session whose start failed has none: it gets one now, never runs elsewhere.
+    const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
+    if (project && this.deps.sandboxes?.wants(session, project)) {
+      await this.start(session.id, {
+        workspace: { mode: "worktree" },
+        ...(input ? { input } : {}),
+      });
       return;
     }
     const runner = runnerForSession(this.deps, session.id);
@@ -187,7 +231,8 @@ export class SessionLauncher {
       return { session, setupNote: null };
     }
     const project = this.deps.projects.get(session.projectId);
-    const result = await runnerForSession(this.deps, session.id).request(
+    const runner = runnerForSession(this.deps, session.id);
+    const result = await runner.request(
       {
         name: "workspace.prepare",
         sessionId: session.id,
@@ -197,6 +242,7 @@ export class SessionLauncher {
         branch: session.branch ?? undefined,
         baseRef: session.baseBranch ?? project.defaultBranch ?? undefined,
         setupCommands: [],
+        seenSetups: seenSetups(project),
       },
       PREPARE_TIMEOUT_MS,
     );
@@ -208,10 +254,22 @@ export class SessionLauncher {
       branch: result.branch ?? s.branch,
       worktreeRemovedAt: null,
     }));
-    return { session: updated, setupNote: setupFailureNote(result.setup) };
+    return {
+      session: updated,
+      setupNote: await settleSetup(this.gate(runner), updated, project, result),
+    };
   }
 
-  /** Mark a session failed with an inbox item explaining why. */
+  /** What settles setup the runner held (`setup-gate.ts`). */
+  private gate(runner: RunnerPort) {
+    return { inbox: this.deps.inbox, runner, timeoutMs: PREPARE_TIMEOUT_MS };
+  }
+
+  /**
+   * Mark a session failed with an inbox item explaining why. A provider that refused to open it
+   * (`open_failed`) was reported by the runner first, as the process crash that raised the item
+   * (or updated the session's open one), so no second item is raised for the same failure.
+   */
   fail(sessionId: string, key: string, error: unknown): void {
     const message = errorMessage(error);
     this.deps.log?.(`session ${sessionId}: ${message}`);
@@ -220,6 +278,7 @@ export class SessionLauncher {
     const session = this.deps.repo.update(sessionId, (s) =>
       s.status === "stopped" ? s : { ...s, status: "failed" },
     );
+    if (runnerErrorCode(error) === "open_failed") return;
     this.deps.inbox.raiseRunFailed(session, key, message);
   }
 
@@ -232,6 +291,10 @@ export class SessionLauncher {
    * runs. Any other failure (a timeout, a lost connection, an error once the process ran)
    * retires nothing: a process may hold the new token or an earlier one; the next open or the
    * session's end retires them.
+   *
+   * A start the runner answered too late, though a turn of the session already started meanwhile
+   * (its events came first), did open it: it counts as opened, with the resume token its events
+   * carry, rather than failing a session that is working.
    */
   private async open(runner: RunnerPort, session: Session, input: UserInput | undefined) {
     const token = runner.mcpProxyUrl()
@@ -241,6 +304,8 @@ export class SessionLauncher {
           projectId: session.projectId,
         })
       : null;
+    this.markVendorHistory(runner, session);
+    const turnsBefore = this.deps.repo.turnCount(session.id);
     try {
       const result = await runner.request(
         {
@@ -253,13 +318,31 @@ export class SessionLauncher {
         START_TIMEOUT_MS,
       );
       if (token) this.deps.tokens.revokeSession(session.id, token);
+      setUnanswered(this.deps.repo, session.id, null);
       return result;
     } catch (error) {
       const code = runnerErrorCode(error);
       if (token && code === "session_exists") this.deps.tokens.revoke(token);
       if (token && NOTHING_RUNS.has(code ?? "")) this.deps.tokens.revokeSession(session.id);
+      if (unansweredCode(error) && this.deps.repo.turnCount(session.id) > turnsBefore) {
+        this.deps.log?.(`session ${session.id}: ${errorMessage(error)}, but its turn started`);
+        setUnanswered(this.deps.repo, session.id, null);
+        return { resumeToken: null };
+      }
       throw error;
     }
+  }
+
+  /**
+   * Mark a session whose provider hides its conversations from its own apps as it goes
+   * (`StoredStartMeta.vendorHistory`): from now on the runner-start sweep covers it.
+   */
+  private markVendorHistory(runner: RunnerPort, session: Session): void {
+    const provider = runner.providers().find((p) => p.id === session.provider);
+    if (!provider?.capabilities.vendorHistory) return;
+    const meta = this.deps.repo.find(session.id)?.startMeta;
+    if (!meta || meta.vendorHistory) return;
+    this.deps.repo.setStartMeta(session.id, (m) => ({ ...(m ?? meta), vendorHistory: true }));
   }
 
   /**
@@ -297,6 +380,7 @@ export class SessionLauncher {
       // `read_only` level carry it in `autonomy`, so it can change live.
       readOnly: session.role !== "agent",
       codedenHome: this.deps.home,
+      artifactsDir: this.deps.artifacts?.sessionDir(session.id),
       mcpServers,
       ...(ownBranch(session) ? { ownBranch: ownBranch(session) } : {}),
       ...(project?.agentCiEnv === false ? { ciEnv: false } : {}),
@@ -307,6 +391,25 @@ export class SessionLauncher {
   private pendingForkStart(session: Session): ForkStart | null {
     if (session.worktreePath) return null;
     return this.deps.repo.find(session.id)?.startMeta?.forkStart ?? null;
+  }
+
+  /** The workspace a start asked for while it isn't prepared yet (`workspaceStart`). */
+  private pendingWorkspaceStart(session: Session): { workspace: WorkspaceRequest } | null {
+    const workspace = this.deps.repo.find(session.id)?.startMeta?.workspaceStart;
+    return workspace ? { workspace } : null;
+  }
+
+  /**
+   * Keep the workspace this start asks for until it is prepared (`workspaceStart`), before
+   * anything can fail. A fork keeps its own plan (`forkStart`).
+   */
+  private keepWorkspaceStart(sessionId: string, opts: LaunchOptions): void {
+    if (opts.fork) return;
+    this.deps.repo.setStartMeta(sessionId, (m) => ({
+      ...defaultMeta(opts.workspace),
+      ...m,
+      workspaceStart: opts.workspace,
+    }));
   }
 
   /**
@@ -356,6 +459,13 @@ export class SessionLauncher {
       mkdirSync(this.deps.orchestratorDir, { recursive: true });
       return plain(this.deps.orchestratorDir);
     }
+    // A sandbox's runner works in its own clone, at a path it chooses (§9.1).
+    if (clonesWorkspaces(runner)) {
+      return prepareCloneWorkspace(this.deps.git, runner, session, project, req, {
+        fork: fork !== undefined,
+        gate: this.gate(runner),
+      });
+    }
     if (req.mode === "repo_root") return plain(project.path);
     if (req.mode === "existing") {
       if (!req.path || !existsSync(req.path)) {
@@ -387,6 +497,7 @@ export class SessionLauncher {
           branch,
           baseRef,
           setupCommands: req.setupCommands ?? [],
+          seenSetups: seenSetups(project),
           ...(fetch ? { fetch: true } : {}),
           ...(fork?.restoreCheckpoint ? { restoreCheckpoint: fork.restoreCheckpoint } : {}),
         },
@@ -398,7 +509,7 @@ export class SessionLauncher {
         branch: result.branch,
         baseBranch: fork ? fork.baseBranch : (baseRef ?? null),
         fallback: null,
-        setupNote: setupFailureNote(result.setup),
+        setupNote: await settleSetup(this.gate(runner), session, project, result),
       };
     } catch (error) {
       // A fork needs its own worktree (the source's code); it never falls back to the root.

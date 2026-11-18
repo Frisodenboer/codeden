@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type {
   AutonomyLevel,
+  CompactSessionResponse,
   ForkSessionRequest,
   ForkSessionResponse,
   HandoffSessionRequest,
@@ -9,6 +10,8 @@ import type {
   ProviderInfo,
   QueueSender,
   RespondRequest,
+  ReviewSessionRequest,
+  ReviewSessionResponse,
   RoleDefaults,
   SendMessageRequest,
   SendMessageResponse,
@@ -18,7 +21,9 @@ import type {
   StartSessionResponse,
   UpdateSessionRequest,
   UserInput,
+  WorkspaceRequest,
 } from "@codeden/contracts";
+import type { SandboxService } from "../../execution/sandboxes";
 import type { McpTokenStore } from "../../mcp/tokens";
 import type { SettingsStore } from "../../settings-store";
 import type { ArtifactService } from "../artifacts";
@@ -26,6 +31,7 @@ import { badRequest, conflict, ServiceError } from "../errors";
 import type { InboxService } from "../inbox-service";
 import { projectDefaultProvider } from "../projects/project-config";
 import type { ProjectService } from "../projects/project-service";
+import type { ProjectRedetector } from "../projects/redetector";
 import {
   type RunnerDeps,
   type RunnerPort,
@@ -34,6 +40,8 @@ import {
   toServiceError,
 } from "../runner-port";
 import type { UtilityService } from "../utility";
+import { freezeChecks, roundAfter, withRound } from "./checks";
+import { compactingRefusal, compactionRunning, compactRefusal, startCompaction } from "./compact";
 import { derivePurpose, deriveWorkKey, findConflicts } from "./conflicts";
 import { planFork } from "./fork";
 import { planHandoff } from "./handoff";
@@ -45,6 +53,8 @@ import { planModeUnsupported, readOnlyUnsupported } from "./permissions";
 import type { Answerer, QuestionBroker } from "./questions";
 import { applyPendingConfig, updateSession } from "./reconfigure";
 import type { SessionRepo, StoredStartMeta } from "./repo";
+import { planReview } from "./review";
+import { startWorkspace } from "./start-workspace";
 
 export interface SessionServiceDeps extends RunnerDeps {
   repo: SessionRepo;
@@ -61,6 +71,21 @@ export interface SessionServiceDeps extends RunnerDeps {
   utility?: Pick<UtilityService, "handoffSummary">;
   /** Wait before retrying a queued message the runner could not take (default 30 s). */
   outboxRetryMs?: number;
+  /** Refuses starts a project's sandboxes can't host (`docs/remote-runners.md` §8). */
+  sandboxes?: Pick<SandboxService, "assertStartable" | "wants">;
+  /**
+   * Brings a project's record up to date with its folder (`isGitRepo`) when the start-up check
+   * hasn't reached it yet (#425). Without it, starts trust the record as it is.
+   */
+  projectChecks?: Pick<ProjectRedetector, "current">;
+}
+
+/** What the session service needs from the checks loop (`ChecksLoop`). */
+export interface CheckRuns {
+  /** End the session's check run; true when one was running. */
+  cancel(sessionId: string, outcome: "stopped" | "superseded"): Promise<boolean>;
+  /** Whether checks are running for the session now. */
+  isRunning(sessionId: string): boolean;
 }
 
 /** Preferred providers when the choice is `auto` (first ready one wins). */
@@ -83,6 +108,7 @@ export class SessionService {
   readonly launching = new Map<string, Promise<void>>();
   /** Rewrites a turn's input at send time (the orchestration status digest, §8.4). */
   private inputDecorator: InputDecorator | undefined;
+  private checkRuns: CheckRuns | undefined;
   private readonly holds: OutboxHolds;
   /**
    * Sessions with a turn on its way to the runner (between the status check and the runner's
@@ -102,11 +128,25 @@ export class SessionService {
     this.inputDecorator = fn;
   }
 
+  /** The checks loop (§9 Project checks): Stop and new messages end a check run. */
+  setCheckRuns(runs: CheckRuns): void {
+    this.checkRuns = runs;
+  }
+
   /**
    * Model and effort (applied on the next turn), autonomy and plan mode (pushed to the runner)
    * or title.
    */
   update(id: string, req: UpdateSessionRequest): Promise<Session> {
+    if (req.untilChecksPass !== undefined || req.checkRounds !== undefined) {
+      const session = this.deps.repo.get(id);
+      if (session.role !== "agent" || !session.checks?.commands.length) {
+        throw badRequest(
+          "This session has no project checks: add `checks` to .codeden/project.json and start a new session",
+          "no_checks",
+        );
+      }
+    }
     if (req.autonomy === "read_only" || req.planMode !== undefined) {
       const session = this.deps.repo.get(id);
       if (req.autonomy === "read_only") {
@@ -153,11 +193,15 @@ export class SessionService {
 
   async start(req: StartSessionRequest): Promise<StartSessionResponse> {
     const { repo, projects } = this.deps;
+    // The workspace follows `isGitRepo`: read it once the folder has been checked since start.
+    if (req.projectId) await this.deps.projectChecks?.current(req.projectId);
     const project = req.projectId ? projects.get(req.projectId) : null;
     if (project?.archivedAt) throw badRequest("The project is archived", "project_archived");
     if (!project && req.role !== "orchestrator") {
       throw badRequest("projectId is required for this role", "project_required");
     }
+    // Refused before the conflict check: a worktree that can't be made is never queued either.
+    const workspace = startWorkspace(req.workspace, project);
     const purpose = derivePurpose(req.purpose, req.input?.text);
     const workKey = deriveWorkKey({
       workKey: req.workKey,
@@ -197,20 +241,20 @@ export class SessionService {
     const queued = queuedBehind.length > 0;
     const session = this.buildSession(req, project, { purpose, workKey, scope, queued });
     const meta: StoredStartMeta = {
-      workspaceMode: req.workspace.mode,
+      workspaceMode: workspace.mode,
       workspaceFallback: null,
       forced,
       queuedBehind,
       // A pending start keeps its pasted images as artifacts, like a queued message.
       pending: queued
-        ? { input: req.input && this.externalize(session, req.input), workspace: req.workspace }
+        ? { input: req.input && this.externalize(session, req.input), workspace }
         : null,
     };
     repo.create(session, meta);
     if (queued) {
       return { status: "queued", sessionId: session.id, behind: queuedBehind };
     }
-    this.launchInBackground(session.id, req.input, req.workspace);
+    this.launchInBackground(session.id, req.input, workspace);
     return { status: "started", sessionId: session.id };
   }
 
@@ -221,6 +265,7 @@ export class SessionService {
    */
   async fork(id: string, req: ForkSessionRequest): Promise<ForkSessionResponse> {
     const { repo, projects } = this.deps;
+    await this.sourceProjectChecked(id);
     const plan = await planFork({ repo, projects, runner: this.runnerOf(id) }, id, req);
     repo.create(plan.session, plan.meta);
     this.launchInBackground(plan.session.id, undefined, plan.start.workspace, plan.start.fork);
@@ -235,10 +280,32 @@ export class SessionService {
    */
   async handoff(id: string, req: HandoffSessionRequest): Promise<HandoffSessionResponse> {
     const { repo, projects, utility } = this.deps;
+    await this.sourceProjectChecked(id);
     const plan = await planHandoff({ repo, projects, runner: this.runnerOf(id), utility }, id, req);
     repo.create(plan.session, plan.meta);
     this.launchInBackground(plan.session.id, undefined, plan.start.workspace, plan.start.fork);
     return { sessionId: plan.session.id };
+  }
+
+  /**
+   * Review an agent session's changes (§9): a new read-only session, on any provider that
+   * enforces read-only, with its code as a handoff has it and a review brief as the first
+   * message, which starts a turn (`review.ts`). The worktree is made in the background, and the
+   * launcher delivers the brief as it does a handoff's.
+   */
+  async review(id: string, req: ReviewSessionRequest): Promise<ReviewSessionResponse> {
+    const { repo, projects } = this.deps;
+    await this.sourceProjectChecked(id);
+    const plan = await planReview({ repo, projects, runner: this.runnerOf(id) }, id, req);
+    repo.create(plan.session, plan.meta);
+    this.launchInBackground(plan.session.id, undefined, plan.start.workspace, plan.start.fork);
+    return { sessionId: plan.session.id };
+  }
+
+  /** Fork, handoff and review refuse a project that isn't a git repository: check it first. */
+  private async sourceProjectChecked(sessionId: string): Promise<void> {
+    const projectId = this.deps.repo.find(sessionId)?.session.projectId;
+    if (projectId) await this.deps.projectChecks?.current(projectId);
   }
 
   /** Start a queued session whose blockers finished (called by the queue). */
@@ -268,8 +335,13 @@ export class SessionService {
     if (BUSY.has(session.status) || delivering) {
       if (req.whenBusy === "reject") throw conflict("A turn is running", "turn_running");
       if (req.whenBusy === "steer" && !delivering) {
-        await this.steer(id, req.input);
-        return { status: "steered" };
+        try {
+          await this.steer(id, req.input);
+          return { status: "steered" };
+        } catch (error) {
+          // A compaction can't be steered: the message goes once it ends.
+          if (runnerErrorCode(error) !== "compacting") throw error;
+        }
       }
       return this.enqueue(id, req.input, from);
     }
@@ -303,6 +375,7 @@ export class SessionService {
     if (!this.provider(session.provider, id)?.capabilities.steer) {
       throw conflict("This provider cannot steer a running turn", "unsupported");
     }
+    if (compactionRunning(this.deps.repo, session)) throw compactingRefusal();
     const input = this.forRunner(session, raw);
     await this.runnerOf(id)
       .request({ name: "session.steer", sessionId: id, input })
@@ -314,11 +387,41 @@ export class SessionService {
   async interrupt(id: string): Promise<void> {
     this.deps.repo.get(id);
     this.deps.outbox.clear(id);
+    // Between turns, Stop ends the session's check run: no turn is running to interrupt.
+    if (await this.checkRuns?.cancel(id, "stopped")) return;
     await this.runnerOf(id)
       .request({ name: "session.interrupt", sessionId: id })
       .catch((e) => {
         throw toServiceError(e);
       });
+  }
+
+  /**
+   * "Compact now" (`./compact`): the provider compacts the conversation as a turn of its own.
+   * Refused while a turn runs, checks run or messages wait, on providers without
+   * `capabilities.compact`, and for sessions with no conversation yet or archived. Messages sent
+   * meanwhile queue behind it.
+   */
+  async compact(id: string): Promise<CompactSessionResponse> {
+    const session = this.deps.repo.get(id);
+    const refusal = compactRefusal(session, this.provider(session.provider, id), {
+      delivering: this.delivering.has(id),
+      queued: this.deps.outbox.count(id),
+      checking: this.checkRuns?.isRunning(id) ?? false,
+    });
+    if (refusal) throw refusal;
+    this.delivering.add(id);
+    try {
+      await startCompaction(
+        { repo: this.deps.repo, launcher: this.deps.launcher, runnerOf: (s) => this.runnerOf(s) },
+        session,
+      );
+    } finally {
+      this.delivering.delete(id);
+      // Messages that arrived meanwhile go once the compaction is over (or didn't start).
+      if (this.deps.outbox.count(id) > 0) this.flushIfSettled(id);
+    }
+    return { status: "compacting" };
   }
 
   /** Answer a question or approval; `by` is who answered a question (the user or the PM). */
@@ -432,6 +535,17 @@ export class SessionService {
     return this.deps.outbox.count(id) > 0;
   }
 
+  /**
+   * Drop a session's queued messages from one sender (the factory withdrawing requests that no
+   * longer apply). A message already taken out for delivery is gone from the queue and stays sent.
+   * Returns how many were dropped.
+   */
+  dropQueued(id: string, from: QueueSender): number {
+    const mine = this.deps.outbox.list(id).filter((m) => m.from === from);
+    for (const m of mine) this.deps.outbox.remove(m, "dropped");
+    return mine.length;
+  }
+
   // ---------------------------------------------------------------- internals
 
   /**
@@ -441,6 +555,9 @@ export class SessionService {
   private async sendNow(session: Session, raw: UserInput, from: QueueSender): Promise<void> {
     this.delivering.add(session.id);
     try {
+      // A new message takes over from a check run; the loop's own message comes after its run.
+      await this.checkRuns?.cancel(session.id, "superseded");
+      this.countChecksRound(session.id, raw, from);
       const decorated = this.inputDecorator?.(session, raw, from) ?? { input: raw };
       try {
         await this.deliver(session, this.forRunner(session, decorated.input));
@@ -455,6 +572,16 @@ export class SessionService {
       // this delivery in flight and skipped, so nothing else would send what queued up.
       if (this.deps.outbox.count(session.id) > 0) this.flushIfSettled(session.id);
     }
+  }
+
+  /** The checks loop's round count follows a message on its way to the session (`roundAfter`). */
+  private countChecksRound(id: string, input: UserInput, from: QueueSender): void {
+    const round = roundAfter(input, from);
+    if (round === undefined) return;
+    this.deps.repo.update(id, (s) => {
+      const checks = s.checks && withRound(s.checks, round);
+      return checks && checks !== s.checks ? { ...s, checks } : s;
+    });
   }
 
   /**
@@ -483,8 +610,9 @@ export class SessionService {
       archivedAt: null,
     }));
     try {
-      if (session.worktreeRemovedAt) {
-        // Cleanup removed the worktree (§9): recreate it, then resume through the provider.
+      // Cleanup removed the worktree (§9), or a container session's start failed and took its
+      // container with it: make it again, then resume through the provider.
+      if (session.worktreeRemovedAt || this.needsSandbox(session)) {
         await this.deps.launcher.resume(this.deps.repo.get(session.id), input);
         return;
       }
@@ -535,7 +663,7 @@ export class SessionService {
   private launchInBackground(
     id: string,
     input: UserInput | undefined,
-    workspace: StartSessionRequest["workspace"],
+    workspace: WorkspaceRequest,
     fork?: LaunchFork,
   ) {
     const session = this.deps.repo.get(id);
@@ -544,6 +672,17 @@ export class SessionService {
       .launch(id, { input: prepared, workspace, ...(fork ? { fork } : {}) })
       .finally(() => this.launching.delete(id));
     this.launching.set(id, promise);
+  }
+
+  /** A session of a `docker` project that has no container (its start failed). */
+  private needsSandbox(session: Session): boolean {
+    const sandboxes = this.deps.sandboxes;
+    if (!sandboxes || !session.projectId || session.runnerId) return false;
+    try {
+      return sandboxes.wants(session, this.deps.projects.get(session.projectId));
+    } catch {
+      return false;
+    }
   }
 
   /** The runner that hosts this session (`sessions.runnerId`, else the home runner). */
@@ -588,6 +727,8 @@ export class SessionService {
       this.provider(provider),
     );
     const autonomy = req.autonomy ?? project?.autonomy ?? settings.autonomy.default;
+    // A `docker` project's sessions run in containers, which no provider credentials reach yet.
+    this.deps.sandboxes?.assertStartable(req.role, project, this.provider(provider));
     this.assertReadOnlySupported(req.role, provider, autonomy);
     // Either value is refused where plan mode doesn't exist, as for PATCH.
     if (req.planMode !== undefined) this.assertPlanModeSupported(req.role, provider);
@@ -607,6 +748,11 @@ export class SessionService {
       effort: req.effort ?? defaults.effort,
       autonomy,
       planMode: req.planMode ?? false,
+      // Frozen now, from the project's own folder (§9 Project checks).
+      checks: freezeChecks(project?.path, req.role, {
+        untilPass: req.untilChecksPass,
+        maxRounds: req.checkRounds,
+      }),
       status: work.queued ? "queued" : "starting",
       cwd: project?.path ?? ".",
       worktreePath: null,

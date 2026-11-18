@@ -1,7 +1,9 @@
-import type { FactoryItem, FactoryLoop, GitHubPrRef, Project } from "@codeden/contracts";
+import type { FactoryItem, FactoryLoop, GitHubPrRef, MergePath, Project } from "@codeden/contracts";
 import { errorMessage, ServiceError } from "../errors";
 import { type FactoryContext, factoryNotice, raiseInbox } from "./context";
+import { followUpsAtMerge } from "./follow-ups";
 import type { FactoryPr } from "./github-port";
+import { spotCheckAtMerge } from "./spot-checks";
 import { stuckDecisionId, stuckInboxId } from "./stuck";
 
 /**
@@ -17,7 +19,7 @@ export const readyInboxId = (itemId: string) => `inbox:factory-ready:${itemId}`;
 export const escalatedInboxId = (itemId: string) => `inbox:factory-escalated:${itemId}`;
 
 /** The inbox items about an item's PR: ready to merge, protected area, stuck (and its dark-factory decision). */
-function prInboxIds(itemId: string): string[] {
+export function prInboxIds(itemId: string): string[] {
   return [
     readyInboxId(itemId),
     escalatedInboxId(itemId),
@@ -46,16 +48,36 @@ export function retargetInboxFor(ctx: FactoryContext, itemId: string, pr: GitHub
   }
 }
 
+/**
+ * The item's PR merged or closed: the factory's requests still waiting in its agent's queue (a
+ * rebase, a revise round, a push to start CI) no longer apply, so none is delivered after the
+ * merge. Messages from a person or the PM stay.
+ */
+export function withdrawRequests(ctx: FactoryContext, item: FactoryItem): void {
+  if (!item.builderSessionId) return;
+  const n = ctx.sessions.withdrawQueued(item.builderSessionId);
+  if (n > 0) {
+    const what = item.pr ? `#${item.pr.number}` : "its PR";
+    ctx.log?.(`factory: ${item.id}: withdrew ${n} queued request(s) after ${what} was decided`);
+  }
+}
+
 /** The PR was merged or closed by someone (a person, on GitHub). */
 export function prDecidedOutside(
   ctx: FactoryContext,
   item: FactoryItem,
   ref: NonNullable<FactoryItem["pr"]>,
 ): void {
+  withdrawRequests(ctx, item);
   const at = ctx.now().toISOString();
   const merged = ref.state === "merged";
+  // A person merged it: only the merges always spot-checked are set aside (`spot-checks.ts`).
+  const project = merged ? ctx.projects.get(item.projectId) : null;
+  const loop = project ? ctx.store.loopOrNew(project.id, ctx.now()) : null;
   ctx.store.updateItem(item.id, (i) => ({
     ...i,
+    ...(merged ? followUpsAtMerge(i, at) : {}),
+    ...(project && loop ? spotCheckAtMerge(project, loop, i, at, false) : {}),
     pr: ref,
     stage: merged ? "merged" : "rejected",
     // A protected area stays the reason it was a person's to merge.
@@ -141,18 +163,41 @@ const REFUSAL_CODES = new Set([
  * against a PR in the merge queue; the rest is tried again on the next tick.
  */
 export function githubRefused(error: unknown): boolean {
+  if (baseJustMoved(error)) return false;
   return error instanceof ServiceError && REFUSAL_CODES.has(error.code);
 }
 
-/** What GitHub said when it didn't merge the queue's head; `refusal` when it refused it. */
-export interface MergeFailed {
-  failed: string;
-  refusal: boolean;
+/** GitHub's answer to a merge sent while it still works out the PR against a base that moved. */
+const BASE_MOVED = /base branch was modified/i;
+
+/**
+ * Whether GitHub turned a merge down only because the default branch moved a moment ago (the
+ * merge before it in the queue): it hasn't worked out the PR against the new base yet. Never a
+ * refusal: the same merge goes through seconds later.
+ */
+export function baseJustMoved(error: unknown): boolean {
+  return BASE_MOVED.test(errorMessage(error));
 }
 
 /**
- * Squash-merge the head of the merge queue. When GitHub doesn't merge it, nothing changes
- * here: what it said comes back, and the queue counts the refusals (`queue.ts`).
+ * `merged_after_<itemId>`: that item's merge was still being watched (CI on the default branch
+ * not finished) when this one merged, so this one stacked on an unverified main (`progress.ts`).
+ */
+export const MERGED_AFTER = "merged_after_";
+
+/**
+ * What GitHub said when it didn't merge a queued PR; `refusal` when it refused it, `settling`
+ * when it only hasn't caught up with the default branch moving (`baseJustMoved`).
+ */
+export interface MergeFailed {
+  failed: string;
+  refusal: boolean;
+  settling: boolean;
+}
+
+/**
+ * Squash-merge a queued PR, recording how it got there (`path`). When GitHub doesn't merge it,
+ * nothing changes here: what it said comes back, and the queue counts the refusals (`queue.ts`).
  */
 export async function autoMerge(
   ctx: FactoryContext,
@@ -161,6 +206,7 @@ export async function autoMerge(
   current: FactoryItem,
   pr: FactoryPr,
   checks: FactoryItem["checks"],
+  how: { path: MergePath; note?: string },
 ): Promise<FactoryLoop | MergeFailed> {
   const title = `${current.title} (#${pr.ref.number})`;
   const res = await ctx.github
@@ -170,21 +216,37 @@ export async function autoMerge(
       sha: null,
       error: errorMessage(error),
       refusal: githubRefused(error),
+      settling: baseJustMoved(error),
     }));
   if (!res.merged) {
     // A 200 with `merged: false` is GitHub's own answer.
-    if (!("error" in res)) return { failed: "GitHub did not merge it", refusal: true };
-    return { failed: res.error, refusal: res.refusal };
+    if (!("error" in res))
+      return { failed: "GitHub did not merge it", refusal: true, settling: false };
+    return { failed: res.error, refusal: res.refusal, settling: res.settling };
   }
   const at = ctx.now().toISOString();
-  ctx.store.updateItem(current.id, (i) => ({
-    ...i,
-    stage: "watching",
-    pr: { ...pr.ref, state: "merged" },
-    mergeSha: res.sha,
-    mergedAt: at,
-    note: "Merged; watching CI on the default branch",
-  }));
+  // Merges whose CI on main is still running: a failure is theirs to answer first.
+  const unverified = ctx.store
+    .items(project.id, ["watching"])
+    .filter((i) => i.id !== current.id)
+    .map((i) => [`${MERGED_AFTER}${i.id}`, at]);
+  ctx.store.updateItem(current.id, (i) => {
+    const kept = followUpsAtMerge(i, at);
+    return {
+      ...i,
+      // A share of automatic merges is set aside for a person's quick look (`spot-checks.ts`).
+      ...spotCheckAtMerge(project, loop, i, at, true),
+      stage: "watching",
+      pr: { ...pr.ref, state: "merged" },
+      mergeSha: res.sha,
+      mergePath: how.path,
+      mergedAt: at,
+      note: how.note ?? "Merged; watching CI on the default branch",
+      followUps: kept.followUps,
+      nudges: { ...kept.nudges, ...Object.fromEntries(unverified) },
+    };
+  });
+  withdrawRequests(ctx, current);
   const ready = ctx.inbox.find(readyInboxId(current.id));
   if (ready?.status === "open") ctx.inbox.close(ready, "resolved", { note: "merged" });
   if (current.issue && current.source !== "revert") {

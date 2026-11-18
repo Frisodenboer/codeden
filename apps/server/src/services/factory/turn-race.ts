@@ -6,7 +6,7 @@ import {
   TURN_RUNNING_TEXT,
 } from "../sessions/outbox-holds";
 import type { FactoryContext } from "./context";
-import { BUILDER_RESUME } from "./prompts";
+import { builderResume } from "./prompts";
 import { isBusy } from "./sessions";
 import { claimSlot } from "./slots";
 
@@ -102,16 +102,19 @@ export async function awaitTurnRaceResume(
  * (`factory_report_reproduction`, `factory_submit_analysis`) are offered only to the builder of
  * an item in building, its provider lists them once, while it opens, and its reports need the
  * item there. If the turn doesn't start, the item goes back to exactly how it was (failed, and
- * recoverable on a later tick), unless a report moved it on meanwhile.
+ * recoverable on a later tick), unless a report moved it on meanwhile. While the factory drains,
+ * `only` the drain's items go back.
  */
 export async function recoverTurnRaceFailures(
   ctx: FactoryContext,
   project: Project,
   loop: FactoryLoop,
+  only?: ReadonlySet<string>,
 ): Promise<void> {
   const failed = ctx.store
     .items(project.id, ["failed"])
     .filter((i) => i.reason === BUILDER_FAILED_REASON && i.builderSessionId)
+    .filter((i) => !only || only.has(i.id))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   for (const item of failed) {
     const s = ctx.repo.find(item.builderSessionId as string)?.session;
@@ -207,7 +210,7 @@ async function resumeBuilder(
     [TOLD_PREFIX + failure.id]: at,
   });
   try {
-    await ctx.sessions.startTurn(s.id, BUILDER_RESUME);
+    await ctx.sessions.startTurn(s.id, builderResume(item));
   } catch (error) {
     const why = errorMessage(error);
     ctx.log?.(`factory: ${item.id}: could not tell the builder to carry on: ${why}`);

@@ -9,7 +9,15 @@ import type {
   WorkType,
 } from "@codeden/contracts";
 import type { FactoryPr } from "./github-port";
-import { isNonCodeFile, isTestFile, isUiFile, protectedHits } from "./policy";
+import {
+  changedPaths,
+  isDocFile,
+  isNonCodeFile,
+  isTestFile,
+  isUiFile,
+  protectedHits,
+} from "./policy";
+import { type RecheckCause, recheckWhy } from "./recheck";
 import { changeSize, overSizeLimit, sizeLimitText } from "./size";
 
 /** Everything the merge checks look at for one pull request. */
@@ -18,10 +26,16 @@ export interface CheckInputs {
   issueTitle: string | null;
   review: ReviewVerdict | null;
   /**
-   * An agent rebased the PR to resolve merge conflicts after the reviewer approved: the
-   * approval waits for the reviewer's re-check of the resolution.
+   * The head commit the review covers (`approval.ts`): an approval passes only while it is the
+   * PR's head. Null when unknown.
    */
-  recheck?: boolean;
+  approvedHead: string | null;
+  /**
+   * The PR's head moved after the reviewer approved: an agent resolved merge conflicts, or new
+   * commits came. The approval waits for the reviewer's re-check of what changed; null when no
+   * re-check is owed.
+   */
+  recheck?: RecheckCause | null;
   /** Provider of the reviewer, for the pending message. */
   reviewer: string | null;
   /** The item's pipeline; a docs change that touches no code needs no agent review. */
@@ -38,10 +52,20 @@ export interface CheckInputs {
    * first saw the head); before that "no checks" counts as not reported yet.
    */
   ciTimedOut: boolean;
+  /**
+   * The PR's red CI fails only checks that fail on the default branch too (`inherited-ci.ts`):
+   * the `ci` check waits with this detail instead of failing. Absent or null: judged as usual.
+   */
+  ciInherited?: string | null;
   limits: FactoryLimits;
   tuning: FactoryTuning;
   /** Why the PM let this item go over the size limit; null when it didn't. */
   largeChange: string | null;
+  /**
+   * An automatic revert of a factory merge (`revert.ts`): its own CI run is its test evidence,
+   * it needs no screenshots (it restores what was reviewed with them) and its size isn't counted.
+   */
+  revert?: boolean;
   areas: ProtectedAreas;
   now: string;
 }
@@ -76,6 +100,11 @@ export const CONFLICTS_DETAIL =
 export const RECHECK_DETAIL =
   "Rebased to resolve merge conflicts after the approval: the reviewer re-checks the resolution (git range-diff)";
 
+/** The `review` check's detail while the approval covers an older head than the PR's. */
+export function newCommitsDetail(approved: string | null, head: string | null): string {
+  return `${recheckWhy("commits", approved, head)}: the approval covers only the head it reviewed, so the reviewer re-reviews what changed (git range-diff)`;
+}
+
 const NEVER_STARTED = "CI never started on ";
 
 /** Why the `ci` check failed when no CI ever reported on the head commit. */
@@ -89,9 +118,24 @@ export function notAuthorFixable(check: MergeCheck): boolean {
   return check.name === "ci" && (check.detail ?? "").startsWith(NEVER_STARTED);
 }
 
-/** Code files of a change (not tests, docs, config or assets). */
+/**
+ * Code files of a change (not tests, docs, config or assets), for the tests checks only: a
+ * change without code needs no tests or test results. Whether it is reviewed is `docsOnly`.
+ */
 export function codeFiles(files: readonly string[]): string[] {
   return files.filter((f) => !isTestFile(f) && !isNonCodeFile(f));
+}
+
+/**
+ * Whether a PR is documentation only, so the docs pipeline may merge it without the
+ * independent review: GitHub listed every file, and each one, old paths of renames included,
+ * is documentation (`isDocFile`). A manifest, lock file, workflow, test or deleted file of any
+ * other kind means it is reviewed like any other PR.
+ */
+export function docsOnly(pr: Pick<FactoryPr, "files" | "renamedFrom" | "changedFiles">): boolean {
+  const all = changedPaths(pr);
+  if (all.length === 0 || (pr.changedFiles ?? 0) > pr.files.length) return false;
+  return all.every(isDocFile);
 }
 
 function list(items: string[], max = 5): string {
@@ -114,8 +158,10 @@ export function evaluateChecks(i: CheckInputs): { checks: MergeCheck[]; outcome:
   ) => out.set(name, { name, state, detail, escalate, at: i.now });
   const files = i.pr.files;
 
+  // A rename or copy counts under its old path too: moving a file out of a protected folder
+  // removes it there.
   const hits = protectedHits({
-    files,
+    files: [...new Set([...files, ...(i.pr.renamedFrom ?? [])])],
     text: [i.pr.title, i.pr.body, i.issueTitle ?? ""].join("\n"),
     limits: i.limits,
     areas: i.areas,
@@ -125,12 +171,17 @@ export function evaluateChecks(i: CheckInputs): { checks: MergeCheck[]; outcome:
       hits.paths.length ? `paths: ${list(hits.paths.map((h) => h.path))}` : "",
       hits.topics.length ? `topics: ${hits.topics.join(", ")}` : "",
     ].filter(Boolean);
-    set("protected_paths", "fail", `Touches protected areas (${parts.join("; ")})`, true);
+    // Files that are always protected say why: CodeDen's own run on the user's machine or steer
+    // the factory, and license files set the project's license terms.
+    const always = hits.paths.flatMap((h) => (h.why ? [`${h.path} (${h.why})`] : []));
+    const why = always.length ? `. These always need a person: ${list(always, 3)}` : "";
+    set("protected_paths", "fail", `Touches protected areas (${parts.join("; ")})${why}`, true);
   } else set("protected_paths", "pass", null);
 
   const size = changeSize(i.pr);
   const measured = `${size.lines.toLocaleString("en")} lines in ${size.files} files${size.uncounted ? ` (${size.uncounted} lockfiles or generated files not counted)` : ""}`;
-  if (!overSizeLimit(size, i.tuning)) set("size", "pass", measured);
+  if (i.revert) set("size", "skipped", `A revert: not counted (${measured})`);
+  else if (!overSizeLimit(size, i.tuning)) set("size", "pass", measured);
   else if (i.largeChange) set("size", "pass", `${measured}; allowed by the PM: ${i.largeChange}`);
   else set("size", "fail", `${measured}, over the limit of ${sizeLimitText(i.tuning)}`);
 
@@ -144,7 +195,8 @@ export function evaluateChecks(i: CheckInputs): { checks: MergeCheck[]; outcome:
         set("ci", "pass", null);
         break;
       case "failure":
-        set("ci", "fail", `CI failed: ${list(i.pr.failedChecks) || "see the PR"}`);
+        if (i.ciInherited) set("ci", "pending", i.ciInherited);
+        else set("ci", "fail", `CI failed: ${list(i.pr.failedChecks) || "see the PR"}`);
         break;
       case "pending":
         set("ci", "pending", "CI is running");
@@ -161,15 +213,25 @@ export function evaluateChecks(i: CheckInputs): { checks: MergeCheck[]; outcome:
         break;
     }
 
-  const code = codeFiles(files);
+  // Code and UI count under a rename's old path too: moving code into docs/ removes the code.
+  const paths = changedPaths(i.pr);
+  const code = codeFiles(paths);
   // The docs pipeline has no agent review (Implement docs change -> Merge), as long as the
-  // change really is docs only; anything touching code is reviewed like any other change.
-  const reviewed = !(i.type === "docs" && code.length === 0);
+  // change really is documentation only; config, manifests, lock files, workflows, tests and
+  // code are reviewed like any other change.
+  const reviewed = !(i.type === "docs" && docsOnly(i.pr));
   if (!reviewed)
     set("review", "skipped", "Docs-only change: the docs pipeline has no agent review");
   else if (!i.review)
     set("review", "pending", `Waiting for the review${i.reviewer ? ` (${i.reviewer})` : ""}`);
-  else if (i.review.verdict === "approve" && i.recheck) set("review", "pending", RECHECK_DETAIL);
+  else if (i.review.verdict === "approve" && i.recheck === "conflicts")
+    set("review", "pending", RECHECK_DETAIL);
+  // An approval covers one head: commits since then wait for the reviewer.
+  else if (
+    i.review.verdict === "approve" &&
+    (i.recheck || !i.pr.headSha || i.approvedHead !== i.pr.headSha)
+  )
+    set("review", "pending", newCommitsDetail(i.approvedHead, i.pr.headSha));
   else if (i.review.verdict === "approve") set("review", "pass", i.review.summary);
   else set("review", "fail", `${i.review.verdict}: ${i.review.summary}`);
 
@@ -198,7 +260,16 @@ export function evaluateChecks(i: CheckInputs): { checks: MergeCheck[]; outcome:
       tests.length ? `${tests.length} test files changed` : "Reviewer: no tests needed",
     );
 
-  if (hasTestResults(i.pr.body)) set("test_results", "pass", "Test results in the PR description");
+  const ci = out.get("ci")?.state;
+  if (i.revert) {
+    // The revert restores code CI passed before: its own CI run is the evidence.
+    const evidence = "A revert: its own CI run is the test evidence";
+    if (ci === "pass") set("test_results", "pass", evidence);
+    else if (ci === "fail") set("test_results", "fail", `${evidence}, and it failed`);
+    else if (ci === "skipped") set("test_results", "skipped", "A revert, and no CI is configured");
+    else set("test_results", "pending", `${evidence}: waiting for it`);
+  } else if (hasTestResults(i.pr.body))
+    set("test_results", "pass", "Test results in the PR description");
   else if (i.testOutput === true) set("test_results", "pass", "Test output attached");
   else if (code.length === 0) set("test_results", "skipped", "No code changed");
   else if (i.testOutput === null) set("test_results", "pending", "Checking for test results");
@@ -236,8 +307,10 @@ export function evaluateChecks(i: CheckInputs): { checks: MergeCheck[]; outcome:
         : "Reviewer found no security concerns",
     );
 
-  const ui = files.filter(isUiFile);
+  const ui = paths.filter(isUiFile);
   if (ui.length === 0) set("ui_evidence", "skipped", "No UI files changed");
+  else if (i.revert)
+    set("ui_evidence", "skipped", "A revert: it restores UI that was reviewed with screenshots");
   else if (i.evidence === true) set("ui_evidence", "pass", "Screenshots attached");
   else if (i.evidence === null) set("ui_evidence", "pending", "Checking for screenshots");
   else

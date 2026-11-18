@@ -2,13 +2,19 @@ import type { FactoryTuning } from "@codeden/contracts";
 import { useId } from "react";
 import { Field } from "@/components/automations/form-bits";
 import { InfoHint } from "@/components/common/info-hint";
-import { Input } from "@/components/ui/input";
+import { NumberField } from "@/components/common/number-field";
+import { AgentPicker } from "./agents-tuning";
 import { REVIEW_AREAS_HELP, SCOUT_HELP } from "./meta";
 
 /** The scout's knobs (dark factory). */
 export type ScoutDraft = Pick<
   FactoryTuning,
-  "minBacklog" | "discoveryIntervalMin" | "discoveryPerRound" | "maxIssuesPerRound"
+  | "minBacklog"
+  | "discoveryIntervalMin"
+  | "discoveryPerRound"
+  | "maxIssuesPerRound"
+  | "scoutProvider"
+  | "scoutModel"
 >;
 
 /** What the backlog threshold means, for its hint and the scout's description. */
@@ -22,11 +28,6 @@ export function backlogHelp(minBacklog: number): string {
 function queueLow(minBacklog: number): string {
   return minBacklog === 1 ? "no issue waits" : `fewer than ${minBacklog} issues wait`;
 }
-
-const int = (s: string, min = 0): number | undefined => {
-  const n = Number.parseInt(s, 10);
-  return Number.isFinite(n) && n >= min ? n : undefined;
-};
 
 /** The dark factory's scout limits in the factory settings. */
 export function ScoutTuning<T extends ScoutDraft>({
@@ -64,13 +65,11 @@ export function ScoutTuning<T extends ScoutDraft>({
               : `issue${tuning.minBacklog === 1 ? "" : "s"} wait for an agent.`
           }
         >
-          <Input
+          <NumberField
             id={`${id}-backlog`}
-            type="number"
             min={0}
-            step={1}
             value={tuning.minBacklog}
-            onChange={(e) => onChange({ ...tuning, minBacklog: int(e.target.value) ?? 0 })}
+            onChange={(minBacklog) => onChange({ ...tuning, minBacklog })}
             className="text-[13px]"
           />
         </Field>
@@ -79,25 +78,21 @@ export function ScoutTuning<T extends ScoutDraft>({
           htmlFor={`${id}-every`}
           hint={`How often the scout runs a review round: it plans what to look at, its area reviewers review, and it files issues. ${tuning.minBacklog === 0 ? "Scheduled rounds are off while the threshold is 0." : `It also waits until ${queueLow(tuning.minBacklog)}.`}`}
         >
-          <Input
+          <NumberField
             id={`${id}-every`}
-            type="number"
             min={1}
             value={Math.round(tuning.discoveryIntervalMin / 60)}
-            onChange={(e) =>
-              onChange({ ...tuning, discoveryIntervalMin: (int(e.target.value, 1) ?? 1) * 60 })
-            }
+            onChange={(hours) => onChange({ ...tuning, discoveryIntervalMin: hours * 60 })}
             className="text-[13px]"
           />
         </Field>
         <Field label="Review areas per round" htmlFor={`${id}-areas`} hint={REVIEW_AREAS_HELP}>
-          <Input
+          <NumberField
             id={`${id}-areas`}
-            type="number"
             min={0}
             max={8}
             value={tuning.discoveryPerRound}
-            onChange={(e) => onChange({ ...tuning, discoveryPerRound: int(e.target.value) ?? 0 })}
+            onChange={(discoveryPerRound) => onChange({ ...tuning, discoveryPerRound })}
             className="text-[13px]"
           />
         </Field>
@@ -106,17 +101,25 @@ export function ScoutTuning<T extends ScoutDraft>({
           htmlFor={`${id}-issues`}
           hint="The most issues the scout files from one round. It files only what is most worth doing, so a round can file fewer or none."
         >
-          <Input
+          <NumberField
             id={`${id}-issues`}
-            type="number"
             min={1}
             value={tuning.maxIssuesPerRound}
-            onChange={(e) =>
-              onChange({ ...tuning, maxIssuesPerRound: int(e.target.value, 1) ?? 1 })
-            }
+            onChange={(maxIssuesPerRound) => onChange({ ...tuning, maxIssuesPerRound })}
             className="text-[13px]"
           />
         </Field>
+        <AgentPicker
+          id={`${id}-agent`}
+          label="Scout"
+          provider={tuning.scoutProvider}
+          model={tuning.scoutModel}
+          hint="Runs the scout and its area reviewers, long-lived agents that read a lot of code each round. Automatic: the project's provider. A scout or area reviewer on another provider or model starts afresh at its next round."
+          meanwhile="the scout starts on another available provider"
+          onChange={(scoutProvider, scoutModel) =>
+            onChange({ ...tuning, scoutProvider, scoutModel })
+          }
+        />
       </div>
     </div>
   );

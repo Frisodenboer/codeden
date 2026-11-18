@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isLoginFileName } from "./login-names";
 
 /** Context for path checks: the worktree plus any extra directories the agent may use. */
 export interface PathContext {
@@ -11,6 +12,17 @@ export interface PathContext {
    * `cd` earlier in the command moved. Defaults to `cwd`. Never widens the worktree.
    */
   dir?: string;
+  /**
+   * The PowerShell drive (or provider) the shell's location is on, lower-cased, when a `cd` earlier
+   * in the command moved it off the filesystem (`cd HKCU:\Software`, `Set-Location Env:`). Relative
+   * paths then name items on that drive, not files under `dir` (`./paths`' `providerPath`).
+   */
+  psDrive?: string;
+  /**
+   * Locations `pushd`/`Push-Location` saved earlier in the command, the latest last, for
+   * `popd`/`Pop-Location` to go back to (`./locations`).
+   */
+  pushed?: readonly SavedLocation[];
   /** Extra writable roots (SessionOptions.additionalDirectories). */
   extraRoots?: readonly string[];
   /** The OS temp directories. Defaults to `osTempRoots()` for the running platform. */
@@ -29,6 +41,30 @@ export interface PathContext {
    * (`./codeden-home`), and `$CODEDEN_HOME` resolves to it.
    */
   codedenHome?: string;
+  /**
+   * The session's own artifacts folder in CodeDen's home (`SessionOptions.artifactsDir`,
+   * `<home>/artifacts/<session id>`): its screenshots and pasted images. A call that only reads
+   * may read there freely (`./codeden-home`'s `forReading`); writes and deletes there still ask.
+   */
+  artifactsDir?: string;
+  /**
+   * Set by `forReading` (`./codeden-home`) on the context of a call that only reads: the session's
+   * own artifacts folder then counts as one of its own folders in CodeDen's home.
+   */
+  reading?: boolean;
+  /**
+   * The agent's environment, for where the agent CLIs keep their logins (`CODEX_HOME`,
+   * `CLAUDE_CONFIG_DIR`, `XDG_*`, ...; `./provider-logins`). Defaults to `process.env`.
+   */
+  env?: Readonly<Record<string, string | undefined>>;
+}
+
+/** A location saved on the shell's location stack: `PathContext`'s `dir` and `psDrive`. */
+export interface SavedLocation {
+  dir?: string;
+  psDrive?: string;
+  /** The named stack it is on (`Push-Location -StackName x`), lower-cased; none for the default. */
+  stack?: string;
 }
 
 /** True when the context's paths are Windows paths. */
@@ -39,7 +75,8 @@ export function pathApi(ctx: PathContext): path.PlatformPath {
   return isWin(ctx) ? path.win32 : path.posix;
 }
 
-function homeOf(ctx: PathContext): string {
+/** The home directory `~` expands to. */
+export function homeOf(ctx: PathContext): string {
   return ctx.home ?? process.env.HOME ?? process.env.USERPROFILE ?? "";
 }
 
@@ -47,15 +84,19 @@ function tempRootsOf(ctx: PathContext): readonly string[] {
   return ctx.tempRoots ?? osTempRoots(ctx.platform);
 }
 
-/** Home variables. Matched in any case: PowerShell's `$home` is the home directory too. */
-const HOME_VARS = /^(\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?=$|[\\/])/i;
+/**
+ * Home variables. Matched in any case: PowerShell's `$home` is the home directory too. PowerShell
+ * also writes `$env:X` in braces, `${env:X}`.
+ */
+const HOME_VARS =
+  /^(\$HOME|\$\{HOME\}|\$env:USERPROFILE|\$\{env:USERPROFILE\}|%USERPROFILE%)(?=$|[\\/])/i;
 /**
  * Temp variables. Shell names are case-sensitive, so `$tmp` (a common name for what `mktemp`
  * printed) is not the temp directory; PowerShell's and cmd's names are not.
  */
 const TEMP_VARS = [
   /^(\$TMPDIR|\$\{TMPDIR\}|\$TEMP|\$\{TEMP\}|\$TMP|\$\{TMP\})(?=$|[\\/])/,
-  /^(\$env:TEMP|\$env:TMP|%TEMP%|%TMP%)(?=$|[\\/])/i,
+  /^(\$env:TEMP|\$env:TMP|\$\{env:TEMP\}|\$\{env:TMP\}|%TEMP%|%TMP%)(?=$|[\\/])/i,
 ];
 /**
  * CodeDen's home variable: case-sensitive in POSIX shells only. Agents don't inherit it
@@ -64,7 +105,7 @@ const TEMP_VARS = [
  */
 const CODEDEN_HOME_VARS = [
   /^(\$CODEDEN_HOME|\$\{CODEDEN_HOME\})(?=$|[\\/])/,
-  /^(\$env:CODEDEN_HOME|%CODEDEN_HOME%)(?=$|[\\/])/i,
+  /^(\$env:CODEDEN_HOME|\$\{env:CODEDEN_HOME\}|%CODEDEN_HOME%)(?=$|[\\/])/i,
 ];
 
 /**
@@ -118,6 +159,54 @@ function relative(root: string, target: string, ctx: PathContext): string {
 /** True when two absolute paths name the same file. Case-insensitive on Windows. */
 export function samePath(a: string, b: string, ctx: PathContext): boolean {
   return relative(a, b, ctx) === "";
+}
+
+/** A PowerShell provider path: its drive or provider, and the file path it stands for, if any. */
+export interface ProviderPath {
+  /** The drive (`hkcu`, `env`, `cert`) or provider (`registry`, `filesystem`), lower-cased. */
+  drive: string;
+  /** The filesystem path, for a `FileSystem::` path and the `Temp:` drive. */
+  path?: string;
+}
+
+/** PowerShell drives (and providers) that only hold the running shell's own state. */
+export const SHELL_DRIVES: ReadonlySet<string> = new Set([
+  "env",
+  "environment",
+  "variable",
+  "function",
+  "alias",
+]);
+
+/**
+ * A path that doesn't depend on the current location: a drive letter (`C:`), a UNC path, the
+ * home directory (`~`) or a variable (`$env:TEMP\x`, `%TEMP%`).
+ */
+const ROOTED = /^(?:[a-z]:|[\\/]{2}|~|\$|%)/i;
+
+/**
+ * A PowerShell provider path on Windows, which Node's path functions would read as a relative
+ * path: a drive named by more than one letter (`HKCU:\Software\Foo`, `Env:FOO`, `Cert:\`) or a
+ * provider-qualified path (`Registry::HKEY_CURRENT_USER\…`,
+ * `Microsoft.PowerShell.Core\FileSystem::C:\x`). After a `cd` onto such a drive (`ctx.psDrive`),
+ * a relative path (`Foo`, `.`, `..\Bar`, `\Software`) is an item on that drive too. Undefined for
+ * a file path, and elsewhere than Windows, where a colon is an ordinary character in a file name.
+ */
+export function providerPath(target: string, ctx: PathContext): ProviderPath | undefined {
+  if (!isWin(ctx)) return undefined;
+  const value = target.trim().replace(/^["']|["']$/g, "");
+  const qualified = /^(?:[\w.]+\\)?([a-z]\w*)::(.*)$/is.exec(value);
+  if (qualified) {
+    const drive = (qualified[1] as string).toLowerCase();
+    return drive === "filesystem" ? { drive, path: qualified[2] as string } : { drive };
+  }
+  const named = /^([a-z_]\w+):(.*)$/is.exec(value);
+  if (!named) return ctx.psDrive && !ROOTED.test(value) ? { drive: ctx.psDrive } : undefined;
+  const drive = (named[1] as string).toLowerCase();
+  const temp = tempRootsOf(ctx)[0];
+  if (drive !== "temp" || !temp) return { drive };
+  // PowerShell's `Temp:` drive is the user's temp folder.
+  return { drive, path: `${temp}\\${(named[2] as string).replace(/^[\\/]+/, "")}` };
 }
 
 /** True when `target` is inside the worktree or one of the extra roots. */
@@ -226,7 +315,14 @@ const SECRET_BASENAMES = new Set([
 const SAFE_ENV_SUFFIXES = [".example", ".sample", ".template", ".dist", ".defaults"];
 const SECRET_EXTENSIONS = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
 
-/** True for files that commonly hold credentials (`.env`, SSH keys, `.npmrc`, `*.pem`, ...). */
+/** A process's environment on Linux: `/proc/self/environ`, `/proc/1/environ`, a thread's. */
+const PROC_ENVIRON = /^\/proc\/[^/]+\/(task\/[^/]+\/)?environ$/;
+
+/**
+ * True for files that commonly hold credentials (`.env`, SSH keys, `.npmrc`, `*.pem`, ...),
+ * a process's environment (`/proc/self/environ`) and the agent CLIs' own login files by name
+ * (`./login-names`: `~/.codex/auth.json`, `.credentials.json`, ...).
+ */
 export function isSecretPath(target: string): boolean {
   const normalized = target
     .trim()
@@ -234,6 +330,7 @@ export function isSecretPath(target: string): boolean {
     .replace(/\\/g, "/");
   const base = normalized.split("/").pop()?.toLowerCase() ?? "";
   if (!base) return false;
+  if (PROC_ENVIRON.test(normalized)) return true;
   if (base === ".env" || base.startsWith(".env.")) {
     return !SAFE_ENV_SUFFIXES.some((s) => base.endsWith(s));
   }
@@ -244,5 +341,6 @@ export function isSecretPath(target: string): boolean {
   }
   if (SECRET_BASENAMES.has(base)) return true;
   if (SECRET_EXTENSIONS.some((ext) => base.endsWith(ext))) return true;
+  if (isLoginFileName(normalized)) return true;
   return /(^|\/)\.(ssh|aws|gnupg|docker)\//i.test(normalized) && !base.endsWith(".pub");
 }

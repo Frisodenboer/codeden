@@ -1,24 +1,36 @@
-import type { FactoryItem, FactoryLoop, GitHubPrRef, Project, Session } from "@codeden/contracts";
+import {
+  type FactoryItem,
+  type FactoryLoop,
+  type Project,
+  type Session,
+  specHeld,
+} from "@codeden/contracts";
 import { errorMessage } from "../errors";
 import { isTransientRunnerError, isTurnRunningError } from "../sessions/outbox-holds";
 import { CI_KICK_NUDGE } from "./ci-kick";
+import { letGoReviewer } from "./cleanup";
 import type { FactoryContext } from "./context";
 import { markStuck } from "./outcomes";
 import { continuePrompt } from "./prompts-integration";
+import { providerFailure, providerWide } from "./provider-failure";
 import { awaitedProvider, noteProviderWaits, type ProviderWait } from "./provider-wait";
 import { prAgent } from "./rebase";
 import { isRecheckObligation } from "./recheck";
+import { isReReviewRecord } from "./rereview";
 import { CLEAN_REVIEW } from "./review-environment";
-import { isBusy } from "./sessions";
+import { isBusy, neverRanTurn } from "./sessions";
 import { claimSlot } from "./slots";
+import { builderOpenPr, isEarlyPrRecord } from "./spec-early-pr";
 import { ownsTurnRaceFailure } from "./turn-race";
 
 /**
  * Infrastructure failures don't strand work (§10.1). An item that failed for a reason outside
  * its code (its builder or reviewer session died, the builder is gone, CI never started while
  * Actions can run) goes back by itself on the next tick after the cause is gone: to
- * verification when its PR is open (the PR is picked up again, not redone), to building with
- * a "continue" message otherwise, or to the queue for a fresh builder when the old one is gone.
+ * verification when its PR is open (the PR is picked up again, not redone; a PR agent that is
+ * gone or never started is let go, and a fresh integrator takes the PR over when it needs one),
+ * to building with a "continue" message otherwise, or to the queue for a fresh builder when the
+ * old one is gone or never started (it never ran a turn, so its brief never reached the provider).
  * At most `MAX_RECOVERIES` times per item. Failures recorded before `failureKind` existed are
  * recognised by their reason.
  */
@@ -56,21 +68,25 @@ export function recoverable(item: FactoryItem): boolean {
   return isInfraFailure(item) && recoveries(item) < MAX_RECOVERIES;
 }
 
-/** The item's open PR: its own, or one its builder opened (found by session or branch). */
+/**
+ * The item's open PR: its own, or one its builder opened (found by session or branch). Not one
+ * opened while its spec is held: that waits for the approval (`spec-early-pr.ts`).
+ */
 function openPr(ctx: FactoryContext, project: Project, item: FactoryItem, builder?: Session) {
-  const open = (ref: GitHubPrRef | null | undefined) =>
-    ref && (ref.state === "open" || ref.state === "draft") ? ref : null;
-  if (item.pr) return open(ctx.github.prRef(project.id, item.pr.number) ?? item.pr);
-  if (!builder) return null;
-  return open(builder.pr ?? ctx.github.prForSession(project.id, builder.id, builder.branch));
+  if (item.pr) {
+    const ref = ctx.github.prRef(project.id, item.pr.number) ?? item.pr;
+    return ref.state === "open" || ref.state === "draft" ? ref : null;
+  }
+  if (!builder || specHeld(item)) return null;
+  return builderOpenPr(ctx, project.id, builder);
 }
 
 /**
  * The nudges a recovered item starts from: the earlier attempt's waits and reminders are
  * dropped (they would stop the fresh one at once), but every obligation it still owes is kept:
  * its recoveries, revise rounds and rebase requests, a conflict resolution the reviewer still
- * has to re-check (`recheck.ts`; asked again of whichever reviewer takes it), and PRs still to
- * be closed.
+ * has to re-check (`recheck.ts`; asked again of whichever reviewer takes it), PRs still to
+ * be closed, and the heads its verdicts and automatic re-reviews covered (`rereview.ts`).
  */
 function freshNudges(nudges: FactoryItem["nudges"], at: string): FactoryItem["nudges"] {
   const keep = Object.entries(nudges).filter(
@@ -81,6 +97,8 @@ function freshNudges(nudges: FactoryItem["nudges"], at: string): FactoryItem["nu
       k.startsWith("conflict_from_") ||
       isRecheckObligation(k) ||
       k.startsWith("supersede_") ||
+      isEarlyPrRecord(k) ||
+      isReReviewRecord(k) ||
       k === CLEAN_REVIEW,
   );
   return {
@@ -103,12 +121,14 @@ export async function recoverInfraFailures(
   loop: FactoryLoop,
   opts: { resume: boolean; only?: ReadonlySet<string> } = { resume: true },
 ): Promise<FactoryLoop> {
-  // A paused loop (budget, failures in a row) starts no agent turns; resuming it recovers.
-  if (loop.state === "paused") return loop;
+  // A paused loop (budget, failures in a row) starts no agent turns; resuming it recovers. Reverts
+  // are the exception: a regression's pause waits on them.
+  const paused = loop.state === "paused";
   let next = loop;
   const providers = ctx.sessions.providers();
   const waits: ProviderWait[] = [];
   for (const item of ctx.store.items(project.id, ["failed"])) {
+    if (paused && item.source !== "revert") continue;
     if (!recoverable(item) || (opts.only && !opts.only.has(item.id))) continue;
     // A builder that lost a message race to its own turn is told to carry on by `turn-race.ts`.
     if (ownsTurnRaceFailure(ctx, item)) continue;
@@ -165,45 +185,75 @@ async function recoverOne(
     // Cleanup archived its sessions; they are needed again (a message brings them back).
     sessionsArchivedAt: null,
   } as const;
+  // A PR agent (an integrator) whose start never reached its provider never got its brief: a
+  // rebase or CI request would be its first and only instruction, so it counts as gone.
+  const lost = builder !== undefined && neverRanTurn(ctx.repo, builder);
   if (pr) {
-    ctx.store.updateItem(item.id, (i) => ({
-      ...i,
-      ...base,
-      stage: "verifying",
-      pr,
-      // A builder that is gone is no PR agent any more: conflicts and CI go to an integrator.
-      builderSessionId: builder ? i.builderSessionId : null,
+    // One its provider refused to open (signed out, a CLI too old) also keeps new work off that
+    // provider, as a builder's refused start does (`progress.ts`), so its successor starts on
+    // another provider.
+    const refused =
+      builder && lost && builder.status === "failed"
+        ? providerFailure(ctx.repo, ctx.inbox, builder)
+        : null;
+    if (builder && refused && providerWide(refused)) {
+      ctx.sessions.providerFailed(builder.provider, refused);
+    }
+    ctx.store.updateItem(item.id, (i) => {
       // A dead reviewer is let go; a fresh one takes whatever review is still owed (the
-      // whole review, or only a pending re-check, with the earlier verdict kept).
-      reviewerSessionId: reviewerDead ? null : i.reviewerSessionId,
-      note: "Back in verification after a failure outside its code",
-      // A fresh CI clock: the head is timed again from now. CI that never started is started
-      // again by the verify step (`ci-kick.ts`).
-      nudges: {
-        ...freshNudges(i.nudges, at),
-        verifying: at,
-        ...(noCi ? { [CI_KICK_NUDGE]: at } : {}),
-      },
-    }));
+      // whole review, or only a pending re-check, with the earlier verdict kept). The dead one
+      // is archived once the fresh one has started (`cleanup.ts`).
+      const { reviewerSessionId, earlierSessionIds } = reviewerDead ? letGoReviewer(i) : i;
+      return {
+        ...i,
+        ...base,
+        stage: "verifying",
+        pr,
+        // A builder that is gone (or never started) is no PR agent any more: conflicts and CI
+        // go to a fresh integrator, with its brief, on a provider that can take work. One that
+        // never started becomes an earlier session, archived by cleanup; one that opens late
+        // after all is stopped and archived as replaced (`late-start.ts`).
+        builderSessionId: builder && !lost ? i.builderSessionId : null,
+        reviewerSessionId,
+        earlierSessionIds:
+          builder && lost ? [...new Set([...earlierSessionIds, builder.id])] : earlierSessionIds,
+        note: "Back in verification after a failure outside its code",
+        // A fresh CI clock: the head is timed again from now. CI that never started is started
+        // again by the verify step (`ci-kick.ts`).
+        nudges: {
+          ...freshNudges(i.nudges, at),
+          verifying: at,
+          ...(noCi ? { [CI_KICK_NUDGE]: at } : {}),
+        },
+      };
+    });
     ctx.log?.(`factory: ${item.id}: back in verification after an infrastructure failure`);
     return loop;
   }
-  if (builder && builder.status !== "stopped") {
+  // A builder that never ran a turn never got its brief: a "continue" message would be its
+  // first and only instruction, so it counts as gone.
+  if (builder && builder.status !== "stopped" && !lost) {
     return resume ? resumeBuilder(ctx, project, loop, item, builder) : loop;
   }
-  // The builder is gone: a fresh one picks the work up from the queue.
-  ctx.store.updateItem(item.id, (i) => ({
-    ...i,
-    ...base,
-    stage: "backlog",
-    builderSessionId: null,
-    reviewerSessionId: null,
-    review: null,
-    checks: [],
-    note: "Back in the queue after a failure outside its code: its builder is gone",
-    nudges: freshNudges(i.nudges, at),
-    earlierSessionIds: [...new Set([...i.earlierSessionIds, ...(builder ? [builder.id] : [])])],
-  }));
+  // The builder is gone (or never started): a fresh one picks the work up from the queue with
+  // the current brief, on whichever provider can take it. Its reviewer is let go with it; both
+  // become earlier sessions, archived once none of them is busy (`cleanup.ts`). One that opens
+  // late after all is stopped and archived as replaced (`late-start.ts`).
+  ctx.store.updateItem(item.id, (i) => {
+    const { reviewerSessionId, earlierSessionIds } = letGoReviewer(i);
+    return {
+      ...i,
+      ...base,
+      stage: "backlog",
+      builderSessionId: null,
+      reviewerSessionId,
+      review: null,
+      checks: [],
+      note: "Back in the queue after a failure outside its code: its builder is gone",
+      nudges: freshNudges(i.nudges, at),
+      earlierSessionIds: [...new Set([...earlierSessionIds, ...(builder ? [builder.id] : [])])],
+    };
+  });
   return loop;
 }
 

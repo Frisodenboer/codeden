@@ -20,8 +20,11 @@ function project(
   repo?: string,
 ): Project {
   const base = {
+    isGitRepo: true,
     defaultBranch: "main",
     defaultProvider: null,
+    defaultModel: null,
+    defaultEffort: null,
     autonomy: null,
     autonomyMode: "assisted" as const,
     visionPath: ".codeden/VISION.md",
@@ -29,6 +32,7 @@ function project(
     killSwitch: false,
     timezone: null,
     agentCiEnv: true,
+    execution: { backend: "local" as const },
     pinned: false,
     sortOrder: 0,
     createdAt: ago(60 * 24 * 12),
@@ -261,13 +265,14 @@ const caps = {
   mcp: true,
   skills: true,
   readOnly: true,
+  compact: true,
 };
 
 export const providers: ProviderInfo[] = [
   {
     id: "claude",
     displayName: "Claude Code",
-    capabilities: { ...caps, liveAutonomy: true },
+    capabilities: { ...caps, liveAutonomy: true, mcpStatus: true, hookRuns: true },
     models: [
       {
         id: "opus",
@@ -300,11 +305,13 @@ export const providers: ProviderInfo[] = [
     displayName: "Codex",
     capabilities: {
       ...caps,
+      mcpStatus: true,
       subagents: false,
       userQuestions: false,
       planMode: false,
       skills: true,
       liveAutonomy: false,
+      vendorHistory: true,
     },
     // What a Codex install reports once discovered: every model takes low to max, each with
     // its own default effort, and exactly one is the default model.
@@ -438,6 +445,8 @@ export const providers: ProviderInfo[] = [
     displayName: "Cursor",
     capabilities: {
       ...caps,
+      // ACP has no compaction request: only the agent's own compaction runs.
+      compact: false,
       steer: false,
       rollback: false,
       fork: false,
@@ -464,6 +473,7 @@ export const providers: ProviderInfo[] = [
     displayName: "Gemini CLI",
     capabilities: {
       ...caps,
+      compact: false,
       steer: false,
       userQuestions: false,
       subagents: false,

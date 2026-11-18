@@ -176,7 +176,7 @@ describe("factory PRs without CI (merge conflicts, a new head)", () => {
     // No revise round: an agent can't turn CI on.
     expect(item(id).attempts).toBe(0);
     // The reviewer's verdict, arriving after that, is still kept on the item.
-    expect(review(id, CHANGES).recorded).toBe(true);
+    expect((await review(id, CHANGES)).recorded).toBe(true);
     expect(item(id).review?.summary).toBe(CHANGES.summary);
   });
 
@@ -214,7 +214,7 @@ describe("factory PRs without CI (merge conflicts, a new head)", () => {
     Object.assign(pr, { checks: "failure", failedChecks: ["test"] });
     await tick();
     expect(item(id)).toMatchObject({ stage: "building", attempts: 1 });
-    const res = review(id, CHANGES);
+    const res = await review(id, CHANGES);
     expect(res.recorded).toBe(true);
     await tick();
     expect(lastMessageTo(builder)).toMatch(/sort\.exe \/O/);
@@ -224,6 +224,8 @@ describe("factory PRs without CI (merge conflicts, a new head)", () => {
     env = createFactoryEnv();
     enable();
     const { id, pr, builder } = await verifying();
+    // It ran the turn that opened the PR: it stays the PR's agent (`recover.ts`).
+    env.ranTurn(builder);
     conflicting(pr);
     env.factory.data.updateItem(id, (i) => ({
       ...i,
@@ -241,6 +243,7 @@ describe("factory PRs without CI (merge conflicts, a new head)", () => {
     env = createFactoryEnv();
     enable();
     const { id, pr, builder } = await verifying();
+    env.ranTurn(builder);
     // It failed for missing CI with its revise rounds used up, and cleanup archived its builder
     // (removing the worktree). The audit is required, and none has run on this head yet (as
     // after a restart).

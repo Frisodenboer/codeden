@@ -1,14 +1,19 @@
 import type {
+  ArchivedSessionsPage,
+  ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
   CalendarEvent,
   CalendarEventInput,
   ClaudeSdkStatus,
+  CompactSessionResponse,
   ConflictRecord,
   CreateProjectRequest,
   CreateProjectResponse,
   DiffResult,
   DiffScope,
   DisconnectGithubResponse,
+  DismissInboxResponse,
+  ExecutionBackendsResponse,
   FollowUp,
   FollowUpInput,
   ForkSessionRequest,
@@ -21,6 +26,7 @@ import type {
   GitStatusResponse,
   HandoffSessionRequest,
   HandoffSessionResponse,
+  HideProviderHistoryResponse,
   Idea,
   IdeaInput,
   IdeaPatch,
@@ -29,14 +35,19 @@ import type {
   LoginToolId,
   Planner,
   Project,
+  ProjectCheck,
   ProjectFileOp,
   ProjectFileOpResponse,
+  ProviderHistoryResponse,
   RefreshModelsResponse,
   RefreshProjectResponse,
   ResolveConflictRequestInit,
   ResolveConflictResponse,
   RestoreFilesRequest,
   RestoreFilesResponse,
+  RestoreInboxResponse,
+  ReviewSessionRequest,
+  ReviewSessionResponse,
   Role,
   RuntimeResponse,
   ScheduledOverview,
@@ -45,6 +56,8 @@ import type {
   SessionFileContent,
   SessionFileList,
   SessionSnapshot,
+  SessionSnapshotQuery,
+  SessionTranscriptExport,
   Settings,
   SettingsPatch,
   SetupStatus,
@@ -117,7 +130,11 @@ export interface CodeDenClient {
 
   // Realtime (§6): snapshot, then subscribe from its seq.
   getSnapshot(): Promise<Snapshot>;
-  getSessionSnapshot(sessionId: string): Promise<SessionSnapshot>;
+  /**
+   * A session's transcript: the whole session, or with `query.turns` its latest root turns
+   * (`before` pages back, `item` reaches back to an item).
+   */
+  getSessionSnapshot(sessionId: string, query?: SessionSnapshotQuery): Promise<SessionSnapshot>;
   /**
    * Subscribe to the live event stream (domain events; the mock also sends agent events).
    * Calling it again replaces the subscription. Returns an unsubscribe function.
@@ -136,12 +153,30 @@ export interface CodeDenClient {
   // Sessions and turns.
   getSessionDetail(sessionId: string): Promise<SessionDetail>;
   /**
+   * These sessions, archived or not (at most `SESSION_LOOKUP_MAX` ids); ids that don't exist
+   * are left out. For the sessions views need that the snapshot no longer carries (§6).
+   */
+  getSessions(sessionIds: readonly string[]): Promise<Session[]>;
+  /**
+   * A page of a project's archived agent sessions, most recently archived first. The snapshot
+   * carries only the recent ones (§6).
+   */
+  listArchivedSessions(
+    projectId: string,
+    query?: ArchivedSessionsQueryInit,
+  ): Promise<ArchivedSessionsPage>;
+  /**
    * The output the server stored for a tool call, for when the transcript's copy was cut
    * (`output.truncated`): large outputs are fetched on demand, not pushed (§6).
    */
   getToolOutput(sessionId: string, itemId: string): Promise<ToolOutputResponse>;
   sendMessage(sessionId: string, input: UserInputInit, mode: SendMode): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
+  /**
+   * "Compact now": the provider compacts the conversation as a turn of its own
+   * (`ProviderCapabilities.compact`). Rejects with 409 while a turn runs or messages wait.
+   */
+  compactSession(sessionId: string): Promise<CompactSessionResponse>;
   respond(sessionId: string, requestId: string, response: RuntimeResponse): Promise<void>;
   startSession(input: StartSessionRequestInit): Promise<StartSessionResponse>;
   stopSession(sessionId: string): Promise<void>;
@@ -155,6 +190,16 @@ export interface CodeDenClient {
    * work as its first message instead of the conversation (§9). The source is left as it is.
    */
   handoffSession(sessionId: string, req: HandoffSessionRequest): Promise<HandoffSessionResponse>;
+  /**
+   * Review a session's changes (§9): a new read-only session, on the chosen provider, with its
+   * code and a review brief. The source is unchanged.
+   */
+  reviewSession(sessionId: string, req: ReviewSessionRequest): Promise<ReviewSessionResponse>;
+  /**
+   * The session's transcript as Markdown, with a file name, to copy or download and share
+   * outside CodeDen (§13). Every thread is included; reasoning, tool output and diffs aren't.
+   */
+  exportSession(sessionId: string): Promise<SessionTranscriptExport>;
   /** Hide a session and remove its worktree (§9); `force` drops uncommitted changes. */
   archiveSession(sessionId: string, opts?: { force?: boolean }): Promise<ArchiveSessionResponse>;
   unarchiveSession(sessionId: string): Promise<Session>;
@@ -175,11 +220,32 @@ export interface CodeDenClient {
 
   // Inbox (§11.1).
   resolveInbox(itemId: string, resolution: InboxResolution): Promise<InboxItem>;
+  /**
+   * Run a failed run's session again on its provider. Rejects with the reason (and fix) when
+   * the provider can't run, or with the new error when it fails again (the item then counts
+   * one more attempt); resolves with the resolved item when it starts.
+   */
+  retryInbox(itemId: string): Promise<InboxItem>;
+  /**
+   * Dismiss several items in one request. Items that wait on the user (`inboxWaitsOnYou`) and
+   * ids that aren't open are skipped; the answer lists the ones dismissed, for Undo.
+   */
+  dismissInbox(itemIds: string[]): Promise<DismissInboxResponse>;
+  /** Undo a bulk dismiss: reopen those of `itemIds` it closed that are still dismissed. */
+  restoreInbox(itemIds: string[]): Promise<RestoreInboxResponse>;
 
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;
   /** Rename, change defaults, or pin and unpin a project (§13). */
   updateProject(projectId: string, patch: UpdateProjectRequest): Promise<Project>;
+  /**
+   * Where agent sessions can run (`docs/remote-runners.md` §5), each backend with the reason it
+   * can't be used; with `projectId`, also whether that project may use it.
+   */
+  executionBackends(query?: {
+    projectId?: string;
+    refresh?: boolean;
+  }): Promise<ExecutionBackendsResponse>;
   /**
    * Save the manual project order (§13): every non-archived project id, exactly once.
    * Resolves with the projects in their new order.
@@ -217,6 +283,13 @@ export interface CodeDenClient {
   loginCommand(tool: LoginToolId): Promise<LoginCommandResponse>;
   /** Ask a provider for its models again (a model was released, the CLI was updated). */
   refreshModels(providerId: string): Promise<RefreshModelsResponse>;
+  /**
+   * The conversations CodeDen started that a provider's own apps still list as the user's
+   * history (`capabilities.vendorHistory`). Changes nothing.
+   */
+  getProviderHistory(providerId: string): Promise<ProviderHistoryResponse>;
+  /** Hide those conversations (archived, not deleted), after the user confirmed the list. */
+  hideProviderHistory(providerId: string): Promise<HideProviderHistoryResponse>;
   /** Claude Code support: the Claude Agent SDK, installed on demand into `<home>/deps`. */
   getClaudeSdkStatus(): Promise<ClaudeSdkStatus>;
   /** Start (or join) the Claude Code support install; poll `getClaudeSdkStatus` for progress. */
@@ -255,11 +328,18 @@ export interface CodeDenClient {
   searchProjectMentions(projectId: string, query: string): Promise<MentionCandidate[]>;
   /** The `/` commands and skills `provider` would load in the project (the New session draft). */
   listProjectSlashCommands(projectId: string, provider: string): Promise<SlashCommand[]>;
+  /** The project's checks a new session would freeze (§9 Project checks), for the draft. */
+  listProjectChecks(projectId: string): Promise<ProjectCheck[]>;
   openTerminal(opts: OpenTerminalOptions): TerminalChannel;
   /** The session browser: live viewer socket, tabs, navigation, dev servers (§12.2). */
   readonly browser: BrowserApi;
   /** URL for an artifact's bytes (screenshots, generated images, attachments). */
   artifactUrl(artifactId: string): string;
+  /**
+   * "Load image" on a remote image in Markdown (#341): an address on the server that fetches
+   * exactly `url`, once. Ask again for each click; never build it from a URL in the page.
+   */
+  remoteImageUrl(url: string): Promise<string>;
   /** Compress a final message for read-aloud with the utility model (§11.3). */
   speechSummary(text: string): Promise<SpeechSummaryResponse>;
 

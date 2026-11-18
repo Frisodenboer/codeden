@@ -56,7 +56,10 @@ describe("PRs of failed and escalated items", () => {
     await tick();
     await env.factory.archiver.idle();
     expect(item(id).nudges.rebase_1).toBeUndefined();
-    expect(item(id).note).toMatch(/resolved; waiting for a person/);
+    // Red CI on the rebased head: no automatic re-review, and it says what it needs (#259).
+    expect(item(id).note).toBe(
+      "Merge conflicts resolved. Stopped after 0 revise rounds; needs a re-review (Retry)",
+    );
     // Done: cleanup archives it again, and the factory never merges it.
     expect(env.repo.get(builder).archivedAt).not.toBeNull();
     expect(env.archived.filter((s) => s === builder)).toHaveLength(2);
@@ -194,6 +197,7 @@ describe("failures outside the work's code", () => {
     await tick();
     // The builder dies before it opens a PR (a runner restart, a message racing its turn).
     const builder = item(id).builderSessionId as string;
+    env.ranTurn(builder);
     await env.setStatus(builder, "failed");
     env.providers = [];
     await tick();
@@ -260,6 +264,8 @@ describe("failures outside the work's code", () => {
 
     env.gh.actions = true;
     const on = await verifying("none", "Add a timer", 4);
+    // It ran the turn that opened the PR: it stays the PR's agent (`recover.ts`).
+    env.ranTurn(on.builder);
     later(2 * 60_000);
     await tick();
     expect(item(on.id)).toMatchObject({ stage: "failed", failureKind: "infrastructure" });

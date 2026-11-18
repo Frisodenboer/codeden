@@ -5,6 +5,7 @@ import type {
   FactoryItemStage,
   FactoryLoopState,
   FactoryPrState,
+  InvestigationOutcome,
   MergeCheckName,
   PipelineStep,
   WorkType,
@@ -70,6 +71,7 @@ export const LOOP_LABEL: Record<FactoryLoopState, { label: string; tone: Tone }>
   verifying: { label: "Verifying", tone: "waiting" },
   paused: { label: "Paused", tone: "waiting" },
   stopped: { label: "Stopped", tone: "failed" },
+  draining: { label: "Draining", tone: "waiting" },
 };
 
 export const STAGE_LABEL: Record<FactoryItemStage, { label: string; tone: Tone }> = {
@@ -101,12 +103,12 @@ export const PR_STATE_LABEL: Record<FactoryPrState, { label: string; tone: Tone;
   queued: {
     label: "Queued",
     tone: "waiting",
-    help: "Every check passed. The factory merges one pull request at a time, oldest approved first.",
+    help: "Every check passed. The factory merges every pull request that is ready, oldest approved first, seconds apart.",
   },
   updating: {
     label: "Updating",
     tone: "running",
-    help: "Next to merge, but behind the default branch: GitHub merges the default branch in, then CI runs on the new head. No agent is needed.",
+    help: "Behind the default branch and due a re-test: GitHub merges the default branch in, then CI runs on the new head. No agent is needed.",
   },
   rebasing: {
     label: "Rebasing",
@@ -127,7 +129,7 @@ export const PR_STATE_LABEL: Record<FactoryPrState, { label: string; tone: Tone;
   waiting_for_you: {
     label: "Waiting for you",
     tone: "waiting",
-    help: "A person merges this one (auto-merge is off, a protected area, an untrusted author, or checks that failed). The factory keeps it free of merge conflicts meanwhile.",
+    help: "A person merges this one (auto-merge is off, a protected area or an untrusted author), or its checks failed: then Retry sends it back to a fresh review, and new commits on it are re-reviewed by themselves. The factory keeps it free of merge conflicts meanwhile.",
   },
   stuck: {
     label: "Stuck",
@@ -147,6 +149,16 @@ export const TYPE_LABEL: Record<WorkType, string> = {
   bug: "Bug",
   feature: "Feature",
   docs: "Documentation",
+};
+
+/** What the first step decided (the item page's Reproduction or Analysis card), in words. */
+export const OUTCOME_LABEL: Record<InvestigationOutcome, string> = {
+  reproduced: "Reproduced",
+  not_reproduced: "Not reproduced",
+  implement: "Build it",
+  already_done: "Already possible",
+  needs_info: "Needs more information",
+  out_of_scope: "Out of scope",
 };
 
 export const AREA_LABEL: Record<DiscoveryArea, string> = {
@@ -238,7 +250,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
     case "done":
       return "Merged.";
     case "stopped":
-      return "The work stopped: not reproduced, declined, failed or closed. You can run it again from its page.";
+      return "The work stopped: not reproduced, declined, failed or closed. Retry runs it again: with its pull request still open, that pull request goes back to a fresh review; otherwise the work starts over. A failed pull request that gets new commits is re-reviewed by itself.";
   }
 }
 

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Id, Timestamp } from "./common";
+import { HeldFollowUp } from "./factory-follow-ups";
 
 /**
  * The software factory's pipelines (§10.1): every piece of work is classified as a bug, a
@@ -124,9 +125,71 @@ export const FactoryAnalysisReport = z
 export type FactoryAnalysisReport = z.infer<typeof FactoryAnalysisReport>;
 
 /**
+ * Where a feature's spec is in its approval (`FactoryTuning.specApproval`, software factory only):
+ * `pending` (a person approves it or asks for changes before it is built), `approved` (the
+ * builder implements it), `changes_requested` (the builder revises its analysis and submits it
+ * again, which makes it `pending` once more).
+ */
+export const SpecApprovalState = z.enum(["pending", "approved", "changes_requested"]);
+export type SpecApprovalState = z.infer<typeof SpecApprovalState>;
+
+/** Longest feedback a person can give with a request for changes to a spec. */
+export const SPEC_FEEDBACK_MAX = 4_000;
+
+/** A feature's spec waiting for, or past, a person's approval before it is built. */
+export const SpecApproval = z.object({
+  state: SpecApprovalState,
+  /** When the builder submitted the spec now on record (the latest version). */
+  requestedAt: Timestamp,
+  /** When it was decided; null while pending. */
+  decidedAt: Timestamp.nullable().default(null),
+  /**
+   * Who decided: `user` (you, in CodeDen), or `auto` when approval was turned off (or the project
+   * became a dark factory) while it waited. Null while pending.
+   */
+  by: z.enum(["user", "auto"]).nullable().default(null),
+  /** What the person asked to change (with `changes_requested`, kept with the next version). */
+  feedback: z.string().max(SPEC_FEEDBACK_MAX).nullable().default(null),
+  /** Requests for changes so far. */
+  rounds: z.int().nonnegative().default(0),
+  /**
+   * When the builder was sent the decision (the Implement step, or the changes asked for); null
+   * until the loop sends it, which waits for a free agent.
+   */
+  sentAt: Timestamp.nullable().default(null),
+});
+export type SpecApproval = z.infer<typeof SpecApproval>;
+
+/** Whether the item's spec stops it at Analyze: waiting for a person, or being revised. */
+export function specHeld(item: { specApproval?: { state: string } | null }): boolean {
+  const state = item.specApproval?.state;
+  return state === "pending" || state === "changes_requested";
+}
+
+/**
+ * The version of the spec a decision was made on: the `requestedAt` of the spec that was shown.
+ * A decision on a spec revised since then is refused (409 `spec_changed`), so a stale page never
+ * approves a spec nobody read. Without it, the decision applies to the spec on record.
+ */
+const SpecVersion = Timestamp.optional();
+
+/** A person's decision on a spec that waits for approval. */
+export const FactorySpecDecisionRequest = z.discriminatedUnion("decision", [
+  z.object({ decision: z.literal("approve"), version: SpecVersion }),
+  z.object({
+    decision: z.literal("request_changes"),
+    /** What to change, for the builder (and posted on the issue). */
+    feedback: z.string().trim().min(1).max(SPEC_FEEDBACK_MAX),
+    version: SpecVersion,
+  }),
+]);
+export type FactorySpecDecisionRequest = z.infer<typeof FactorySpecDecisionRequest>;
+
+/**
  * Where a work item is in its pipeline (what the dashboard diagram shows):
  * `intake` (waiting to be classified), `ignored` (untrusted author), `queued` (waiting for a
- * free agent), `reproduce` / `analyze` (first step of bugs and features), `implement` (fix,
+ * free agent), `reproduce` / `analyze` (first step of bugs and features; a feature whose spec
+ * waits for a person's approval is still at `analyze`), `implement` (fix,
  * feature or docs change), `review` (merge checks and the independent review), `merge` (ready
  * for you, merging, or watching the default branch after it), `done`, `stopped`.
  */
@@ -151,6 +214,8 @@ export interface PipelineStepInput {
   investigation: Investigation | null;
   checks: Array<{ state: string }>;
   review: { verdict: string } | null;
+  /** The spec's approval; a feature waiting on it is still at Analyze. */
+  specApproval?: { state: string } | null;
 }
 
 /** Whether the item's merge checks all passed (none pending or failed). */
@@ -172,6 +237,8 @@ export function pipelineStep(item: PipelineStepInput): PipelineStep {
     case "building":
       if (!item.investigation && item.type === "bug") return "reproduce";
       if (!item.investigation && item.type === "feature") return "analyze";
+      // Its spec waits for a person, or is being revised at their request.
+      if (specHeld(item)) return "analyze";
       return "implement";
     case "verifying":
       return checksPassed(item) ? "merge" : "review";
@@ -282,8 +349,26 @@ export const ScoutLensRun = z.object({
 export type ScoutLensRun = z.infer<typeof ScoutLensRun>;
 
 /**
- * One review round of the scout: `planning` (the scout picks review areas), `reviewing` (the
- * area reviewers work), `filing` (the scout files the issues worth doing).
+ * The scout's plan for a round (`factory_plan_round`), recorded the moment it plans. Its area
+ * reviewers start on the loop's next passes as agent slots free up, so planning never waits for
+ * a session to start. A repeated plan call gets this plan back unchanged.
+ */
+export const ScoutPlan = z.object({
+  /** When the scout planned. Area reviewers that haven't started 15 minutes later never do. */
+  at: Timestamp,
+  /** The review areas that get an area reviewer this round, in the scout's order. */
+  lenses: z.array(ScoutLensRequest).default([]),
+  /** Those whose area reviewer hasn't started yet: it waits for a free agent. */
+  pending: z.array(DiscoveryArea).default([]),
+  /** What the scout was told when it planned. */
+  next: z.string(),
+});
+export type ScoutPlan = z.infer<typeof ScoutPlan>;
+
+/**
+ * One review round of the scout: `planning` (the scout picks review areas, then its area
+ * reviewers wait for free agents), `reviewing` (the area reviewers work), `filing` (the scout
+ * files the issues worth doing).
  */
 export const ScoutRound = z.object({
   id: z.string().min(1),
@@ -292,6 +377,8 @@ export const ScoutRound = z.object({
   /** When the scout was last sent work in this round (its turn must end after this). */
   sentAt: Timestamp,
   nudgedAt: Timestamp.nullable().default(null),
+  /** The scout's plan; null until it plans. */
+  plan: ScoutPlan.nullable().default(null),
   lenses: z.array(ScoutLensRun).default([]),
   findings: z.array(ScoutFinding).max(60).default([]),
   filed: z.int().nonnegative().default(0),
@@ -316,6 +403,11 @@ export const ScoutState = z.object({
   lensSessions: z.partialRecord(DiscoveryArea, Id).default({}),
   round: ScoutRound.nullable().default(null),
   lastRoundAt: Timestamp.nullable().default(null),
+  /**
+   * Why the last round closed before it ran its course, in plain words ("Couldn't start area
+   * reviewers (ux): no free agent within 15 minutes."); null when it ran its course.
+   */
+  lastRoundNote: z.string().nullable().default(null),
   rounds: z.int().nonnegative().default(0),
 });
 export type ScoutState = z.infer<typeof ScoutState>;
@@ -328,9 +420,13 @@ export const ScoutStatus = z.object({
   lenses: z.array(
     z.object({ area: DiscoveryArea, sessionId: Id, reported: z.boolean(), active: z.boolean() }),
   ),
+  /** Review areas the scout planned whose area reviewer waits for a free agent. */
+  waiting: z.array(DiscoveryArea).default([]),
   findings: z.int().nonnegative(),
   filed: z.int().nonnegative(),
   lastRoundAt: Timestamp.nullable(),
+  /** Why the last round closed before it ran its course (`ScoutState.lastRoundNote`). */
+  lastRoundNote: z.string().nullable().default(null),
   /**
    * When the next round may start (it also waits for the queue to run low); null while a round
    * runs, before the first one, and when scheduled rounds are off (`minBacklog` 0).
@@ -342,6 +438,11 @@ export const ScoutStatus = z.object({
    * in plain words; null when it can.
    */
   runNowBlockedBy: z.string().nullable().default(null),
+  /**
+   * Review follow-ups of merged PRs held for the scout's next rounds (#435), in the order its
+   * brief lists them: by severity, then oldest first. At most `HELD_FOLLOW_UPS_MAX`.
+   */
+  heldFollowUps: z.array(HeldFollowUp).default([]),
 });
 export type ScoutStatus = z.infer<typeof ScoutStatus>;
 
@@ -362,3 +463,12 @@ export const FactorySetTypeRequest = z.object({
   reason: z.string().trim().max(500).optional(),
 });
 export type FactorySetTypeRequest = z.infer<typeof FactorySetTypeRequest>;
+
+/**
+ * Dismiss a failed item that holds no open pull request: it is marked `rejected` with the
+ * reason (by default, that you dismissed it and why it had stopped).
+ */
+export const FactoryDismissRequest = z.object({
+  reason: z.string().trim().min(1).max(500).optional(),
+});
+export type FactoryDismissRequest = z.infer<typeof FactoryDismissRequest>;

@@ -13,7 +13,9 @@ import {
   ErrorInfo,
   EventEnvelope,
   InboxItem,
+  InboxSettlement,
   Item,
+  inboxAttempts,
   isAgentEnvelope,
   Project,
   ProviderStatus,
@@ -56,9 +58,8 @@ describe("agent events", () => {
     expect(ErrorInfo.parse({ message: "boom" })).toEqual({ message: "boom" });
     expect(ErrorInfo.safeParse({ message: "x", kind: "flaky" }).success).toBe(false);
     expect(ErrorInfo.safeParse({ message: "x", retryAt: "tomorrow" }).success).toBe(false);
-    for (const kind of ["transient", "usage_limit", "context_full", "auth", "fatal"] as const) {
-      roundTrip(ErrorInfo, { message: "x", kind });
-    }
+    const kinds = ["transient", "usage_limit", "context_full", "auth", "setup", "fatal"] as const;
+    for (const kind of kinds) roundTrip(ErrorInfo, { message: "x", kind });
   });
 
   it("narrows tool calls by toolKind", () => {
@@ -259,6 +260,16 @@ describe("entities", () => {
     roundTrip(Session, sampleSession);
     roundTrip(Session, { ...sampleSession, forkedFrom: { sessionId: "s0", checkpoint: 2 } });
     roundTrip(Session, { ...sampleSession, forkedFrom: { sessionId: "s0", checkpoint: null } });
+    // The provider refused to open it because its CLI is too old (#269).
+    const refused = {
+      code: "open_failed",
+      message: "Gemini CLI 0.36.0 is too old",
+      kind: "setup" as const,
+    };
+    expect(roundTrip(Session, { ...sampleSession, startError: refused }).startError).toEqual(
+      refused,
+    );
+    roundTrip(Session, { ...sampleSession, startError: null });
     roundTrip(Session, {
       ...sampleSession,
       forkedFrom: { sessionId: "s0", checkpoint: 1, turnId: "turn-1" },
@@ -277,6 +288,20 @@ describe("entities", () => {
         forkedFrom: { sessionId: "s0", checkpoint: null, kind: "handoff" },
       }).forkedFrom?.kind,
     ).toBe("handoff");
+    // A read-only review of the source's changes (#356).
+    expect(
+      roundTrip(Session, {
+        ...sampleSession,
+        autonomy: "read_only",
+        forkedFrom: { sessionId: "s0", checkpoint: 2, kind: "review" },
+      }).forkedFrom?.kind,
+    ).toBe("review");
+    expect(
+      Session.safeParse({
+        ...sampleSession,
+        forkedFrom: { sessionId: "s0", checkpoint: 2, kind: "audit" },
+      }).success,
+    ).toBe(false);
     // A handoff of the factory's work records who started it (#248).
     expect(
       roundTrip(Session, {
@@ -334,6 +359,17 @@ describe("entities", () => {
       requestId: null,
     });
     roundTrip(InboxItem, { ...sampleInboxItem, kind: "message", notify: "factory" });
+    // Setup commands changed since a person last saw them (#390).
+    roundTrip(InboxItem, {
+      ...sampleInboxItem,
+      id: "inbox:setup-change:p1:0123456789abcdef",
+      kind: "setup_change",
+      title: "Setup commands changed in #42: run them?",
+      body: "```sh\npnpm install\n```",
+      itemId: null,
+      requestId: null,
+      pr: { number: 42, url: "https://github.com/acme/app/pull/42", state: "merged" },
+    });
     roundTrip(Automation, sampleAutomation);
   });
 
@@ -341,6 +377,24 @@ describe("entities", () => {
     const { notify: _, ...stored } = sampleInboxItem;
     expect(InboxItem.parse(stored).notify).toBe("needs_you");
     expect(InboxItem.safeParse({ ...sampleInboxItem, notify: "noise" }).success).toBe(false);
+  });
+
+  it("counts a failed run's attempts, reading items stored without them as 1 (#275)", () => {
+    const { attempts: _, ...stored } = sampleInboxItem;
+    expect(inboxAttempts(InboxItem.parse(stored))).toBe(1);
+    const settled = roundTrip(InboxItem, {
+      ...sampleInboxItem,
+      kind: "run_failed",
+      status: "resolved",
+      attempts: 3,
+      resolvedAt: sampleInboxItem.createdAt,
+      resolution: { by: "codeden", note: "PR #12 merged" },
+    });
+    expect(InboxSettlement.parse(settled.resolution)).toEqual({
+      by: "codeden",
+      note: "PR #12 merged",
+    });
+    expect(InboxItem.safeParse({ ...sampleInboxItem, attempts: 0 }).success).toBe(false);
   });
 
   it("orders projects pinned first, then by sortOrder, then by name", () => {
@@ -464,6 +518,28 @@ describe("provider contracts", () => {
       checkedAt: ts,
     });
     expect(broken.broken?.[0]?.reason).toBe("points at a missing package");
+    // A CLI too old to run names the oldest version that does (#269).
+    const tooOld = roundTrip(ProviderStatus, {
+      providerId: "gemini",
+      installed: true,
+      version: "0.36.0",
+      executablePath: "/usr/bin/gemini",
+      loggedIn: null,
+      authMethod: null,
+      account: null,
+      loginExpiresAt: null,
+      supported: false,
+      issues: [
+        {
+          code: "version_unsupported",
+          message: "Gemini CLI 0.36.0 is too old (needs 0.68.0+). Update it.",
+          fix: { kind: "upgrade", command: "npm install -g @google/gemini-cli@latest" },
+          minVersion: "0.68.0",
+        },
+      ],
+      checkedAt: ts,
+    });
+    expect(tooOld.issues[0]?.minVersion).toBe("0.68.0");
     roundTrip(RuntimeResponse, { kind: "approval", decision: "deny", message: "no" });
     roundTrip(RuntimeResponse, {
       kind: "approval",
@@ -496,6 +572,7 @@ describe("ui websocket", () => {
       settings: defaultSettings(),
       projects: [sampleProject],
       sessions: [sampleSession],
+      archivedSessionCounts: { [sampleProject.id]: 4 },
       inbox: [sampleInboxItem],
       automations: [sampleAutomation],
       runner: {

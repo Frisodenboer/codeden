@@ -1,7 +1,14 @@
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
 import { isInside } from "../util/paths";
 import { childEnv } from "./env";
-import { isAlive, killTree, listDescendants } from "./tree";
+import {
+  isAlive,
+  killProcess,
+  killTree,
+  killTreeAndOrphans,
+  listDescendants,
+  type ProcessLife,
+} from "./tree";
 
 /** A process the runner started (or adopted, like a pty shell). */
 export interface TrackedProcess {
@@ -17,11 +24,29 @@ export interface RunShellOptions {
   timeoutMs?: number;
   onOutput?: (chunk: string) => void;
   label?: string;
+  /** Kill the process tree when this aborts; the result says `cancelled`. */
+  signal?: AbortSignal;
+  /**
+   * Once the command's own process exits, also kill whatever it left running (a server or
+   * watcher started in the background), instead of leaving it be. The result doesn't wait for
+   * that: it may come a moment before they are gone.
+   */
+  endTree?: boolean;
 }
+
+/**
+ * How long a command's output may stay open once its process has exited, while something it
+ * started still holds it: then it is closed and the command counts as finished.
+ */
+const OUTPUT_GRACE_MS = 1_000;
+/** How long after a kill the command may take to exit before it counts as finished anyway. */
+const KILLED_GRACE_MS = 10_000;
 
 export interface RunShellResult {
   exitCode: number | null;
   timedOut: boolean;
+  /** Killed because `signal` aborted. */
+  cancelled?: boolean;
 }
 
 /**
@@ -64,9 +89,17 @@ export class ProcessSupervisor {
     return child;
   }
 
-  /** Run a shell command line, streaming combined output. Never rejects for exit codes. */
+  /**
+   * Run a shell command line, streaming combined output. Never rejects for exit codes. It
+   * finishes when its output closes, or shortly after its own process exits while something it
+   * started keeps the output open (`OUTPUT_GRACE_MS`), so a process left in the background can't
+   * hold it up; `endTree` kills those meanwhile, without holding it up either. The timeout and
+   * `signal` kill the whole tree, also once the shell has exited.
+   */
   runShell(command: string, opts: RunShellOptions): Promise<RunShellResult> {
     return new Promise((resolveResult) => {
+      // Tells what the shell started from what an earlier process with its pid did.
+      const life: ProcessLife = { startedAt: Date.now() };
       const child = this.spawn(command, [], {
         cwd: opts.cwd,
         shell: true,
@@ -75,24 +108,74 @@ export class ProcessSupervisor {
         label: opts.label ?? command,
       });
       let timedOut = false;
+      let cancelled = false;
+      let exited = false;
+      let exitCode: number | null = null;
+      let settled = false;
+      let grace: NodeJS.Timeout | undefined;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearTimeout(grace);
+        opts.signal?.removeEventListener("abort", onAbort);
+        resolveResult({ exitCode, timedOut, ...(cancelled ? { cancelled } : {}) });
+      };
+      /** Stop waiting for the output after `ms`, reading what has already arrived first. */
+      const closeAfter = (ms: number) => {
+        if (settled) return;
+        clearTimeout(grace);
+        grace = setTimeout(
+          () =>
+            setImmediate(() => {
+              if (settled) return;
+              child.stdout?.destroy();
+              child.stderr?.destroy();
+              settle();
+            }),
+          ms,
+        );
+      };
+      // The shell, what runs under it, and what lost its parent there (`killTreeAndOrphans`).
+      const endTree = () =>
+        child.pid === undefined
+          ? Promise.resolve()
+          : killTreeAndOrphans(child.pid, { ...life }).catch(() => undefined);
+      const kill = () => {
+        void endTree().then(() => closeAfter(exited ? OUTPUT_GRACE_MS : KILLED_GRACE_MS));
+      };
       const timer = setTimeout(
         () => {
           timedOut = true;
-          if (child.pid !== undefined) void killTree(child.pid);
+          kill();
         },
         opts.timeoutMs ?? 30 * 60_000,
       );
+      const onAbort = () => {
+        cancelled = true;
+        kill();
+      };
+      if (opts.signal?.aborted) onAbort();
+      else opts.signal?.addEventListener("abort", onAbort, { once: true });
       const onData = (data: Buffer) => opts.onOutput?.(data.toString("utf8"));
       child.stdout?.on("data", onData);
       child.stderr?.on("data", onData);
       child.once("error", (error) => {
-        clearTimeout(timer);
         opts.onOutput?.(`${error.message}\n`);
-        resolveResult({ exitCode: null, timedOut });
+        settle();
+      });
+      child.once("exit", (code) => {
+        exited = true;
+        life.endedAt = Date.now();
+        exitCode = code;
+        // Not awaited: finding what it left running lists every process, on Windows a PowerShell
+        // CIM query of a second or two, which a command that left nothing must not wait for.
+        if (opts.endTree) void endTree();
+        closeAfter(OUTPUT_GRACE_MS);
       });
       child.once("close", (code) => {
-        clearTimeout(timer);
-        resolveResult({ exitCode: code, timedOut });
+        exitCode = code ?? exitCode;
+        settle();
       });
     });
   }
@@ -117,6 +200,10 @@ export class ProcessSupervisor {
     await Promise.all(this.list().map((p) => this.kill(p.pid)));
     if (!sweepDescendants) return;
     const rest = await listDescendants(process.pid).catch(() => [] as number[]);
-    await Promise.all(rest.map((pid) => killTree(pid, 500)));
+    // Each was found, checked by start time on Windows (`treeIn`), so it's ended on its own there:
+    // `taskkill /T` would follow parent ids that may belong to an earlier process.
+    await Promise.all(
+      rest.map((pid) => (process.platform === "win32" ? killProcess(pid) : killTree(pid, 500))),
+    );
   }
 }

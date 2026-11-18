@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { TurnKind } from "../agent-events";
+import { SessionChecks } from "../checks";
 import {
   AutonomyLevel,
   ErrorInfo,
@@ -11,6 +13,7 @@ import {
   Timestamp,
 } from "../common";
 import { Item } from "../items";
+import { McpServerState } from "../mcp-status";
 import { StartedBy, workFields } from "../work";
 import { SessionResult } from "../workbench";
 
@@ -42,19 +45,25 @@ export type SessionStatus = z.infer<typeof SessionStatus>;
 /**
  * How a session was made from another one: `fork` continues the source's conversation through
  * the provider's native fork; `handoff` starts a new conversation, possibly on another
- * provider, from a brief of the source's work (§9). Both start from the source's code.
+ * provider, from a brief of the source's work; `review` is a read-only session, often on
+ * another provider, that reviews the source's changes from a review brief (§9). All start from
+ * the source's code.
  */
-export const ForkKind = z.enum(["fork", "handoff"]);
+export const ForkKind = z.enum(["fork", "handoff", "review"]);
 export type ForkKind = z.infer<typeof ForkKind>;
 
 /**
- * Where a forked or handed-off session came from: the source session and the checkpoint its
- * worktree started from (null when the source had none yet). The source is left as it was.
+ * Where a forked, handed-off or reviewing session came from: the source session and the
+ * checkpoint its worktree started from (null when the source had none yet). The source is left
+ * as it was.
  */
 export const ForkOrigin = z.object({
   sessionId: Id,
   checkpoint: z.int().nonnegative().nullable(),
-  /** A fork or a handoff; absent on forks recorded before handoffs existed, so means `fork`. */
+  /**
+   * A fork, a handoff or a review; absent on forks recorded before handoffs existed, so means
+   * `fork`.
+   */
   kind: ForkKind.optional(),
   /**
    * The source's turn the fork was taken at ("Fork from here"): its conversation ends with
@@ -100,6 +109,12 @@ export const Session = z.object({
    * Absent means false.
    */
   planMode: z.boolean().optional(),
+  /**
+   * The project's checks, frozen when the session was created, and whether it keeps going
+   * until they pass (§9 Project checks). Absent or null: the project had no checks then (or the
+   * session predates them), so there is nothing to run.
+   */
+  checks: SessionChecks.nullable().optional(),
   status: SessionStatus,
   /** Directory the agent runs in. */
   cwd: z.string(),
@@ -127,6 +142,18 @@ export const Session = z.object({
   worktreeRemovedAt: Timestamp.nullable().optional(),
   /** Set when the session was forked from another one (its conversation and code). */
   forkedFrom: ForkOrigin.nullable().optional(),
+  /**
+   * Why the provider last refused to open the session, as the runner reported it (code
+   * `open_failed`), with its `kind` when the provider classified it: `setup` for a CLI too old to
+   * run, `auth` for one that isn't signed in. Absent or null when no open failed.
+   */
+  startError: ErrorInfo.nullable().optional(),
+  /**
+   * The session's MCP servers and their live state, as its provider last reported them
+   * (`capabilities.mcpStatus`, `session.updated.mcpServers`). Absent or null: not reported, e.g.
+   * a provider without the capability or a session that hasn't started.
+   */
+  mcpServers: z.array(McpServerState).nullable().optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
   endedAt: Timestamp.nullable(),
@@ -163,6 +190,8 @@ export const Turn = z.object({
    * recorded before CodeDen kept these, or a provider that doesn't report them.
    */
   forkPoint: z.string().nullable().optional(),
+  /** What the turn was for (`kind` on its `turn.started`). Absent or null: `work`. */
+  kind: TurnKind.nullable().optional(),
 });
 export type Turn = z.infer<typeof Turn>;
 

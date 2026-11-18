@@ -1,9 +1,13 @@
 import {
+  ArchivedSessionsPage,
   CalendarEvent,
   ClaudeSdkStatus,
+  CompactSessionResponse,
   CreateProjectResponse,
   DiffResult,
   DisconnectGithubResponse,
+  DismissInboxResponse,
+  ExecutionBackendsResponse,
   FollowUp,
   ForkSessionResponse,
   FsListResponse,
@@ -11,22 +15,32 @@ import {
   GitPushResponse,
   GitStatusResponse,
   HandoffSessionResponse,
+  HideProviderHistoryResponse,
   Idea,
   InboxItem,
   LoginCommandResponse,
   Planner,
   Project,
+  ProjectChecksResponse,
   ProjectFileOpResponse,
+  ProviderHistoryResponse,
   RefreshModelsResponse,
   RefreshProjectResponse,
+  RemoteImageGrant,
   ReorderProjectsResponse,
   RestoreFilesResponse,
+  RestoreInboxResponse,
+  RetryInboxResponse,
+  ReviewSessionResponse,
+  remoteImagePath,
   ScheduledOverview,
   type SendMessageRequestInit,
+  Session,
   SessionDetail,
   SessionFileContent,
   SessionFileList,
   SessionSnapshot,
+  SessionTranscriptExport,
   Settings,
   SetupStatus,
   SlashCommandList,
@@ -95,13 +109,32 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   return {
     kind: "http",
     getSnapshot: () => get("/snapshot", (v) => Snapshot.parse(v)),
-    getSessionSnapshot: (id) =>
-      get(`/sessions/${enc(id)}/snapshot`, (v) => SessionSnapshot.parse(v)),
+    getSessionSnapshot: (id, query = {}) => {
+      const params = new URLSearchParams();
+      if (query.turns !== undefined) params.set("turns", String(query.turns));
+      if (query.before) params.set("before", query.before);
+      if (query.item) params.set("item", query.item);
+      const qs = params.size ? `?${params}` : "";
+      return get(`/sessions/${enc(id)}/snapshot${qs}`, (v) => SessionSnapshot.parse(v));
+    },
     subscribe: (fromSeq, onMessage) => socket.subscribe(fromSeq, onMessage),
     watchSession: (id, fromSeq, onMessage) => socket.watch(id, fromSeq, onMessage),
     onConnectionChange: (listener) => socket.onState(listener),
 
     getSessionDetail: (id) => get(`/sessions/${enc(id)}`, (v) => SessionDetail.parse(v)),
+    getSessions: (ids) =>
+      get(`/sessions?${new URLSearchParams({ ids: ids.join(",") })}`, (v) =>
+        Session.array().parse(v),
+      ),
+    listArchivedSessions: (projectId, { cursor, limit } = {}) => {
+      const params = new URLSearchParams();
+      if (cursor) params.set("cursor", cursor);
+      if (limit) params.set("limit", String(limit));
+      const qs = params.size ? `?${params}` : "";
+      return get(`/projects/${enc(projectId)}/sessions/archived${qs}`, (v) =>
+        ArchivedSessionsPage.parse(v),
+      );
+    },
     getToolOutput: (id, itemId) =>
       get(`/sessions/${enc(id)}/items/${enc(itemId)}/output`, (v) => ToolOutputResponse.parse(v)),
     async sendMessage(id, input, mode) {
@@ -111,6 +144,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     async interrupt(id) {
       await post(`/sessions/${enc(id)}/interrupt`);
     },
+    compactSession: (id) =>
+      post(`/sessions/${enc(id)}/compact`, {}, (v) => CompactSessionResponse.parse(v)),
     async respond(id, requestId, response) {
       await post(`/sessions/${enc(id)}/respond`, { requestId, response });
     },
@@ -123,6 +158,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post(`/sessions/${enc(id)}/fork`, req ?? {}, (v) => ForkSessionResponse.parse(v)),
     handoffSession: (id, req) =>
       post(`/sessions/${enc(id)}/handoff`, req, (v) => HandoffSessionResponse.parse(v)),
+    reviewSession: (id, req) =>
+      post(`/sessions/${enc(id)}/review`, req, (v) => ReviewSessionResponse.parse(v)),
+    exportSession: (id) =>
+      get(`/sessions/${enc(id)}/export`, (v) => SessionTranscriptExport.parse(v)),
     queue: httpQueueApi(http),
     searchTranscripts: ({ q, projectId, role, includeArchived, cursor, limit }) => {
       const params = new URLSearchParams({ q });
@@ -137,6 +176,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     ...httpSessionConflictApi(http),
     resolveInbox: (id, resolution) =>
       post(`/inbox/${enc(id)}/resolve`, resolution, (v) => InboxItem.parse(v)),
+    retryInbox: (id) =>
+      post(`/inbox/${enc(id)}/retry`, undefined, (v) => RetryInboxResponse.parse(v).item),
+    dismissInbox: (ids) => post("/inbox/dismiss", { ids }, (v) => DismissInboxResponse.parse(v)),
+    restoreInbox: (ids) => post("/inbox/restore", { ids }, (v) => RestoreInboxResponse.parse(v)),
 
     createProject: (input) => post("/projects", input, (v) => CreateProjectResponse.parse(v)),
     async removeProject(id) {
@@ -144,6 +187,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     updateProject: (id, patch) =>
       call("PATCH", `/projects/${enc(id)}`, patch, (v) => Project.parse(v)),
+    executionBackends: ({ projectId, refresh } = {}) => {
+      const params = new URLSearchParams();
+      if (projectId) params.set("projectId", projectId);
+      if (refresh) params.set("refresh", "true");
+      return get(`/execution/backends?${params}`, (v) => ExecutionBackendsResponse.parse(v));
+    },
     reorderProjects: (projectIds) =>
       call("PUT", "/projects/order", { projectIds }, (v) => ReorderProjectsResponse.parse(v)).then(
         (r) => r.projects,
@@ -166,6 +215,14 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     refreshModels: (providerId) =>
       post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) =>
         RefreshModelsResponse.parse(v),
+      ),
+    getProviderHistory: (providerId) =>
+      get(`/providers/${encodeURIComponent(providerId)}/history`, (v) =>
+        ProviderHistoryResponse.parse(v),
+      ),
+    hideProviderHistory: (providerId) =>
+      post(`/providers/${encodeURIComponent(providerId)}/history/hide`, { confirm: true }, (v) =>
+        HideProviderHistoryResponse.parse(v),
       ),
     getClaudeSdkStatus: () => get("/setup/claude-sdk", (v) => ClaudeSdkStatus.parse(v)),
     installClaudeSdk: () => post("/setup/claude-sdk/install", {}, (v) => ClaudeSdkStatus.parse(v)),
@@ -238,8 +295,14 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       get(`/projects/${enc(id)}/commands?provider=${enc(provider)}`, (v) =>
         SlashCommandList.parse(v),
       ),
+    listProjectChecks: (id) =>
+      get(`/projects/${enc(id)}/checks`, (v) => ProjectChecksResponse.parse(v).checks),
     openTerminal: (o) => openTerminalSocket(wsBase, o),
     artifactUrl: (id) => `${origin}/api/artifacts/${enc(id)}`,
+    remoteImageUrl: async (url) => {
+      const grant = await post("/remote-image", { url }, (v) => RemoteImageGrant.parse(v));
+      return `${origin}${remoteImagePath(grant.id)}`;
+    },
     speechSummary: (text) =>
       post("/utility/speech-summary", { text }, (v) => SpeechSummaryResponse.parse(v)),
 

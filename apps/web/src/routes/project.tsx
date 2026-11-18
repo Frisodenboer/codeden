@@ -16,18 +16,26 @@ import { AutonomyModeButton } from "@/components/factory/autonomy-dialog";
 import { OpenFactoryViewButton } from "@/components/factory/factory-actions";
 import { FactoryPanel } from "@/components/factory/factory-panel";
 import { ProjectGithub } from "@/components/github/project-github";
-import { SessionsList } from "@/components/project/lists";
+import { ArchivedSessionsList, SessionsList } from "@/components/project/lists";
 import { NowNext } from "@/components/project/now-next";
+import { ProjectExecution } from "@/components/project/project-execution";
+import { ProjectSettings } from "@/components/project/project-settings";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
 import { useProjectStatus } from "@/lib/orchestration";
 import { useSnapshot } from "@/lib/queries";
-import { type SessionView, sessionCounts, sessionsInView } from "@/lib/session-filter";
+import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "./page-header";
 
-export type ProjectTab = "overview" | "github";
+export type ProjectTab = "overview" | "github" | "settings";
+
+const TAB_LABELS: Record<ProjectTab, string> = {
+  overview: "Overview",
+  github: "GitHub",
+  settings: "Settings",
+};
 
 type ProjectSearch = { tab?: ProjectTab; archived?: boolean };
 
@@ -52,8 +60,8 @@ export function ProjectPage({
   }, [showArchived]);
   const project = data?.projects.find((p) => p.id === projectId);
   if (!data || !project) return null;
-  const counts = sessionCounts(data.sessions, projectId);
-  const listed = sessionsInView(data.sessions, projectId, sessionView);
+  const counts = sessionCounts(data, projectId);
+  const active = activeSessions(data.sessions, projectId);
   const factory = isFactoryMode(project.autonomyMode);
   const titleOf = (id: string | null) => data.sessions.find((s) => s.id === id)?.title ?? null;
   const go = (search: ProjectSearch) =>
@@ -123,7 +131,7 @@ export function ProjectPage({
         className="flex h-10 shrink-0 items-end gap-4 border-b border-border px-6"
         role="tablist"
       >
-        {(["overview", "github"] as const).map((t) => (
+        {(["overview", "github", "settings"] as const).map((t) => (
           <button
             key={t}
             type="button"
@@ -135,7 +143,7 @@ export function ProjectPage({
               tab === t && "border-primary text-foreground",
             )}
           >
-            {t === "overview" ? "Overview" : "GitHub"}
+            {TAB_LABELS[t]}
           </button>
         ))}
       </div>
@@ -143,6 +151,11 @@ export function ProjectPage({
         <div className="mx-auto w-full max-w-6xl space-y-8 px-6 py-6">
           {tab === "github" ? (
             <ProjectGithub project={project} />
+          ) : tab === "settings" ? (
+            <div className="max-w-3xl">
+              <ProjectSettings project={project} />
+              <ProjectExecution project={project} />
+            </div>
           ) : (
             <>
               <NowNext work={work} projectId={projectId} titleOf={titleOf} />
@@ -172,12 +185,10 @@ export function ProjectPage({
                     ))}
                   </div>
                 </div>
-                {listed.length > 0 ? (
-                  <SessionsList sessions={listed} />
-                ) : showArchived ? (
-                  <p className="rounded-xl border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">
-                    No archived sessions. Archive one from its menu to tidy the sidebar.
-                  </p>
+                {showArchived ? (
+                  <ArchivedSessionsList projectId={projectId} />
+                ) : active.length > 0 ? (
+                  <SessionsList sessions={active} />
                 ) : (
                   <div
                     className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground"

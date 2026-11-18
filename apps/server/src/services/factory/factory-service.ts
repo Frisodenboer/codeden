@@ -1,22 +1,35 @@
 import {
+  DRAIN_PER_PROJECT,
+  DRAIN_UNAVAILABLE,
   type FactoryAdmitRequest,
   type FactoryAllowLargeChangeRequest,
   type FactoryAnalysisReport,
   type FactoryDecisionRequest,
   type FactoryDigest,
+  type FactoryDismissRequest,
   type FactoryFileIssueRequest,
   type FactoryFinding,
   type FactoryItem,
+  type FactoryItemResponse,
+  type FactoryLesson,
   type FactoryLoop,
+  type FactoryLoopState,
   type FactoryPlanRoundRequest,
   type FactoryReproductionReport,
+  type FactoryRetryMode,
+  type FactoryScorecard,
   type FactorySetTypeRequest,
+  type FactorySpecDecisionRequest,
+  type FactorySpotCheckRequest,
+  type FactorySpotCheckResponse,
   type FactoryStatus,
   isFactoryMode,
+  type KillSwitchMode,
   type KillSwitchResponse,
   type Project,
   type RawEventEnvelope,
   type ReviewVerdict,
+  type ScorecardDays,
   type Session,
   type SetAutonomyModeRequest,
   type SetAutonomyModeResponse,
@@ -25,7 +38,7 @@ import {
 import type { Db } from "../../db/client";
 import type { EventStore } from "../../events/store";
 import type { SettingsStore } from "../../settings-store";
-import { errorMessage, notFound } from "../errors";
+import { badRequest, conflict, errorMessage, notFound } from "../errors";
 import type { Exec } from "../exec";
 import type { InboxService } from "../inbox-service";
 import type { NoticeDraft } from "../orchestration/notices";
@@ -34,18 +47,28 @@ import type { RunnerPort } from "../runner-port";
 import type { SessionRepo } from "../sessions/repo";
 import type { SessionService } from "../sessions/session-service";
 import { flagAllowList, isAllowListNotice } from "./allow-lists";
-import { ProviderAvailability } from "./availability";
+import { ProviderAvailability, type ProviderRunnable } from "./availability";
 import { SessionArchiver } from "./cleanup";
 import type { FactoryContext } from "./context";
 import { assertCanEnter, haltProject } from "./controls";
 import * as decisions from "./decisions";
 import { writeDigest } from "./digest";
+import { advanceDrain, drainInboxId, drainStatus, startDrain } from "./drain";
+import { fileFollowUp } from "./follow-ups";
+import { dismissFollowUp } from "./follow-ups-held";
 import type { FactoryGithub } from "./github-port";
+import { itemCosts } from "./item-cost";
 import { allowLargeChange } from "./large-change";
+import { forgetLesson, keepLessons } from "./lessons";
 import { runTick } from "./loop";
+import { MainCiReads } from "./main-ci";
 import { PrFiles } from "./overlap";
 import { reportReproduction, submitAnalysis } from "./pipeline";
 import { localDay } from "./policy";
+import { assertNoMergedPr } from "./pr-gone";
+import { ProviderBackoffStore } from "./provider-backoffs";
+import { revertsOnResume } from "./revert";
+import { buildScorecard } from "./scorecard";
 import { runScoutNow } from "./scout";
 import { fileIssue, planRound, reportFindings } from "./scout-reports";
 import {
@@ -55,6 +78,8 @@ import {
   SCOUT_WORK_KEY,
 } from "./sessions";
 import { SlotBoard } from "./slots";
+import { assertSpecAllowsPr, decideSpec } from "./spec-approval";
+import { decideSpotCheck, fileSpotCheckIssue } from "./spot-checks";
 import { buildStatus } from "./status";
 import { FactoryStore } from "./store";
 import { answerProviderQuestion, recordDecision, unattendedSession } from "./unattended";
@@ -67,6 +92,11 @@ export interface FactoryOptions {
   autoTick?: boolean;
   /** How long CI may take to start on a new head commit before it counts as never started (default 10 minutes). */
   ciGraceMs?: number;
+  /**
+   * How long the merge queue gives GitHub to work out the next pull request after a merge moved
+   * the default branch, before it reads it again (default 2 s; 0 in tests: no waiting).
+   */
+  settleMs?: number;
   now?: () => Date;
 }
 
@@ -91,6 +121,14 @@ export interface FactoryServiceDeps {
   log?: (message: string) => void;
 }
 
+/** Resolve after `ms` (at once for 0); the timer never keeps the process alive. */
+function wait(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms).unref?.();
+  });
+}
+
 /**
  * Project autonomy modes, the software factory and the dark factory (§10.1, experimental):
  * modes and limits, the vision, kill switches, the server-driven factory loop with its
@@ -101,6 +139,10 @@ export class FactoryService {
   readonly data: FactoryStore;
   readonly ctx: FactoryContext;
   private readonly chains = new Map<string, Promise<unknown>>();
+  /** Per project, the scout's and its area reviewers' reports, one at a time (`serializeReport`). */
+  private readonly reportChains = new Map<string, Promise<unknown>>();
+  /** Per project, the tick waiting for its turn on the chain (`tick`). */
+  private readonly queuedTicks = new Map<string, Promise<FactoryLoop>>();
   private readonly timers = new Map<string, NodeJS.Timeout>();
   /** Archives finished work's sessions, one at a time, outside the tick chains. */
   readonly archiver: SessionArchiver;
@@ -126,6 +168,7 @@ export class FactoryService {
           runner: deps.runner,
           rateLimits: () => deps.usage.rateLimitWindows?.() ?? [],
           now: deps.options?.now ?? (() => new Date()),
+          backoffs: new ProviderBackoffStore(deps.db),
           log: deps.log,
         }),
         log: deps.log,
@@ -141,6 +184,10 @@ export class FactoryService {
       archiveSessions: (ids) => this.archiver.push(ids),
       slots: new SlotBoard(),
       prFiles: new PrFiles(),
+      upToDateRequired: new Set(),
+      mainCi: new MainCiReads(),
+      settle: () => wait(deps.options?.settleMs ?? 2_000),
+      setKillSwitch: (projectId, on) => this.writeKillSwitch(projectId, on),
       now: deps.options?.now ?? (() => new Date()),
       ciGraceMs: deps.options?.ciGraceMs ?? 10 * 60_000,
       log: deps.log,
@@ -172,27 +219,67 @@ export class FactoryService {
     this.timers.clear();
   }
 
-  /** Run one loop step for a project (serialized per project). */
+  /**
+   * Run one loop step for a project (serialized per project). Calls made while a tick waits for
+   * its turn share that tick, which reads the state when it starts: however often a busy factory
+   * asks, at most one tick waits, so the agents' reports never queue behind a backlog of ticks.
+   */
   tick(projectId: string): Promise<FactoryLoop> {
-    return this.serialize(projectId, "tick", () =>
-      runTick(this.ctx, projectId, { digest: (p, l, day) => this.writeDigest(p, l, day) }),
-    );
+    const queued = this.queuedTicks.get(projectId);
+    if (queued) return queued;
+    const next = this.serialize(projectId, "tick", () => {
+      this.queuedTicks.delete(projectId);
+      // Its steps share one read of the project's items.
+      return this.data.readOnce(projectId, () =>
+        runTick(this.ctx, projectId, { digest: (p, l, day) => this.writeDigest(p, l, day) }),
+      );
+    });
+    this.queuedTicks.set(projectId, next);
+    return next;
   }
 
   /**
-   * Run something that changes a project's loop record after the ticks and reports already
-   * queued for it, so two writers never overwrite each other's changes.
+   * A person's **Check now**: providers backed off after a sign-in failure are tried again (the
+   * person may have just signed in; providers are detected again in the background), then one
+   * loop step runs.
+   */
+  checkNow(projectId: string): Promise<FactoryLoop> {
+    this.ctx.sessions.recheckProviders();
+    return this.tick(projectId);
+  }
+
+  /**
+   * Run something that changes a project's loop record after the ticks and other changes
+   * already queued for it, so two writers never overwrite each other's changes.
    */
   private serialize<T>(projectId: string, what: string, run: () => Promise<T> | T): Promise<T> {
-    const prev = this.chains.get(projectId) ?? Promise.resolve(undefined);
+    return this.enqueue(this.chains, projectId, what, run);
+  }
+
+  /**
+   * Run one of the scout's or its area reviewers' reports after those already queued for the
+   * project, never behind a tick: a tool call answers at once however long a tick takes, and a
+   * tick that read the loop before keeps what it recorded (`keepScoutReports`).
+   */
+  private serializeReport<T>(projectId: string, what: string, run: () => Promise<T> | T) {
+    return this.enqueue(this.reportChains, projectId, what, run);
+  }
+
+  private enqueue<T>(
+    chains: Map<string, Promise<unknown>>,
+    projectId: string,
+    what: string,
+    run: () => Promise<T> | T,
+  ): Promise<T> {
+    const prev = chains.get(projectId) ?? Promise.resolve(undefined);
     const next = prev.catch(() => undefined).then(run);
-    this.chains.set(projectId, next);
+    chains.set(projectId, next);
     void next
       .catch((error: unknown) =>
         this.deps.log?.(`factory: ${what} ${projectId}: ${errorMessage(error)}`),
       )
       .finally(() => {
-        if (this.chains.get(projectId) === next) this.chains.delete(projectId);
+        if (chains.get(projectId) === next) chains.delete(projectId);
       });
     return next;
   }
@@ -289,7 +376,9 @@ export class FactoryService {
               state: "idle" as const,
             }
           : {}),
-        ...(!entering ? { state: "idle" as const, scout: { ...loop.scout, round: null } } : {}),
+        ...(!entering
+          ? { state: "idle" as const, drain: null, scout: { ...loop.scout, round: null } }
+          : {}),
       });
     });
     this.soon(projectId);
@@ -310,40 +399,71 @@ export class FactoryService {
     return loop;
   }
 
-  /** The project kill switch: on stops the loop and every factory session at once. */
-  async setKillSwitch(projectId: string, on: boolean): Promise<KillSwitchResponse> {
-    const project = this.deps.projects.get(projectId);
-    if (project.killSwitch !== on) {
-      const next = { ...project, killSwitch: on, updatedAt: new Date().toISOString() } as Project;
-      this.deps.store.append([
-        { type: "project.updated", sessionId: null, payload: { project: next } },
-      ]);
-    }
-    const stoppedSessions = on ? await this.halt(projectId) : [];
-    if (!on) this.resumeAfterKill(projectId);
-    return { on, stoppedSessions };
+  /**
+   * The project kill switch. On with `mode: "now"` (the default) stops the loop and every factory
+   * session at once, ending a drain. On with `mode: "drain"` ("Finish current work, then stop",
+   * `drain.ts`) takes on no new work and stops by itself once the work in flight has finished,
+   * or after `drainLimitMin`. Off releases the switch and cancels a drain (Resume).
+   */
+  async setKillSwitch(
+    projectId: string,
+    on: boolean,
+    opts: { mode?: KillSwitchMode; drainLimitMin?: number | null } = {},
+  ): Promise<KillSwitchResponse> {
+    if (on && opts.mode === "drain") return this.drain(projectId, opts.drainLimitMin);
+    this.writeKillSwitch(projectId, on);
+    if (on)
+      return { on, stoppedSessions: await this.halt(projectId), draining: false, inFlight: 0 };
+    const drained = this.deps.inbox.find(drainInboxId(projectId));
+    if (drained?.status === "open") this.deps.inbox.close(drained, "resolved", { note: "resumed" });
+    await this.serialize(projectId, "resume after kill", () => this.resumeAfterKill(projectId));
+    return { on, stoppedSessions: [], draining: false, inFlight: 0 };
   }
 
-  /** The global kill switch (`settings.factory.killSwitch`): stops every project's loop. */
-  async setGlobalKillSwitch(on: boolean): Promise<KillSwitchResponse> {
+  /**
+   * The global kill switch (`settings.factory.killSwitch`): stops every project's loop at once.
+   * A drain is per project, so `mode: "drain"` is refused (400 `drain_per_project`). A project
+   * whose drain it cuts short keeps its own switch on, so releasing the global switch leaves it
+   * stopped, as its user asked.
+   */
+  async setGlobalKillSwitch(
+    on: boolean,
+    mode: KillSwitchMode = "now",
+  ): Promise<KillSwitchResponse> {
+    if (on && mode === "drain") {
+      throw badRequest(
+        "Finishing current work before stopping is per project; the global switch stops every factory now",
+        DRAIN_PER_PROJECT,
+      );
+    }
     const settings = this.deps.settings.update({ factory: { killSwitch: on } });
     this.deps.store.append([{ type: "settings.updated", sessionId: null, payload: { settings } }]);
     const stoppedSessions: string[] = [];
     for (const p of this.deps.projects.list()) {
-      if (on) stoppedSessions.push(...(await this.halt(p.id)));
-      else if (!p.killSwitch && this.data.loop(p.id)) this.resumeAfterKill(p.id);
+      if (on) {
+        if (this.data.loop(p.id)?.drain) this.writeKillSwitch(p.id, true);
+        stoppedSessions.push(...(await this.halt(p.id)));
+      } else if (!p.killSwitch && this.data.loop(p.id)) this.resumeAfterKill(p.id);
     }
-    return { on, stoppedSessions };
+    return { on, stoppedSessions, draining: false, inFlight: 0 };
   }
 
-  /** Resume a paused loop (resets the failure count). */
-  resume(projectId: string): FactoryLoop {
-    const loop = this.data.loopOrNew(projectId, this.ctx.now());
-    const next = this.data.saveLoop({
-      ...loop,
-      state: "idle",
-      pausedReason: null,
-      consecutiveFailures: 0,
+  /**
+   * Resume a paused loop (resets the failure count). It also cancels a drain: the loop returns
+   * to normal. Runs after the ticks already queued, so a tick in flight never brings either back.
+   */
+  resume(projectId: string): Promise<FactoryLoop> {
+    const next = this.serialize(projectId, "resume", () => {
+      const loop = this.data.loopOrNew(projectId, this.ctx.now());
+      // Work whose revert merged goes back to its builder, also when CI never said green.
+      revertsOnResume(this.ctx, projectId);
+      return this.data.saveLoop({
+        ...loop,
+        state: "idle",
+        pausedReason: null,
+        consecutiveFailures: 0,
+        drain: null,
+      });
     });
     const paused = this.deps.inbox.find(`inbox:factory-paused:${projectId}`);
     if (paused?.status === "open") this.deps.inbox.close(paused, "resolved", { note: "resumed" });
@@ -351,11 +471,40 @@ export class FactoryService {
     return next;
   }
 
+  /** The loop for the PM's status digest; null outside the factory modes. */
+  loopSummary(
+    projectId: string,
+  ): { loopState: FactoryLoopState; drainInFlight: number | null } | null {
+    const project = this.deps.projects.get(projectId);
+    if (!isFactoryMode(project.autonomyMode)) return null;
+    const loop = this.data.loopOrNew(projectId, this.ctx.now());
+    const killed = project.killSwitch || this.deps.settings.get().factory.killSwitch;
+    return {
+      loopState: killed ? "stopped" : loop.state,
+      drainInFlight: drainStatus(this.ctx, projectId, loop)?.inFlight ?? null,
+    };
+  }
+
   item(projectId: string, itemId: string): FactoryItem {
     const item = this.data.item(itemId);
     if (!item || item.projectId !== projectId)
       throw notFound(`No factory item ${itemId}`, "item_not_found");
     return item;
+  }
+
+  /** An item with what it cost so far (`FactoryItemResponse`; `item-cost.ts`). */
+  async itemResponse(projectId: string, item: FactoryItem): Promise<FactoryItemResponse> {
+    const limits = this.deps.projects.get(projectId).factoryLimits;
+    const costs = await itemCosts(this.ctx, projectId, limits, [item]);
+    return { item, cost: costs.get(item.id) ?? null };
+  }
+
+  /**
+   * The scorecard (`scorecard.ts`): how each builder and reviewer, by provider and model, did on
+   * the work that finished in the last `days`.
+   */
+  scorecard(projectId: string, days: ScorecardDays): Promise<FactoryScorecard> {
+    return buildScorecard(this.ctx, projectId, days);
   }
 
   /** Write today's digest now (the loop writes one per day on its own). */
@@ -389,11 +538,98 @@ export class FactoryService {
     return item;
   }
 
-  /** Run a stopped item again (the loop archives the earlier attempt's sessions). */
-  retry(projectId: string, itemId: string): FactoryItem {
-    const item = decisions.retry(this.ctx, projectId, itemId);
+  /**
+   * Run a stopped item again: its open PR back to review (`rereview`, the default while it is
+   * open), or a fresh attempt from the first step (`rebuild`).
+   */
+  retry(
+    projectId: string,
+    itemId: string,
+    mode?: FactoryRetryMode,
+    by: decisions.DecidedBy = "user",
+  ): FactoryItem {
+    const item = decisions.retry(this.ctx, projectId, itemId, mode, by);
     this.soon(projectId);
     return item;
+  }
+
+  /**
+   * "File issue" (and "File now" on the scout's held list): file one review follow-up of a merged
+   * item as an issue, labelled and linked to its PR (or link it to the open issue with the same
+   * title). Filing it again changes nothing.
+   */
+  fileFollowUp(projectId: string, itemId: string, index: number): Promise<FactoryItem> {
+    return this.serialize(projectId, "file follow-up", () =>
+      fileFollowUp(
+        this.ctx,
+        this.deps.projects.get(projectId),
+        this.item(projectId, itemId),
+        index,
+      ),
+    );
+  }
+
+  /**
+   * "Dismiss" on the scout's held list: the review follow-up leaves it without an issue (the
+   * item keeps it, so "File issue" can still file it). 409 `follow_up_filed` once it has one.
+   */
+  dismissFollowUp(projectId: string, itemId: string, index: number): Promise<FactoryItem> {
+    return this.serialize(projectId, "dismiss follow-up", () =>
+      dismissFollowUp(this.ctx, this.item(projectId, itemId), index),
+    );
+  }
+
+  /**
+   * A person's spot-check of a merge (`spot-checks.ts`): Looks good, or Found a problem with a
+   * note, optionally filed as a follow-up issue. Nothing waits on it.
+   */
+  decideSpotCheck(
+    projectId: string,
+    itemId: string,
+    req: FactorySpotCheckRequest,
+  ): Promise<FactorySpotCheckResponse> {
+    return this.serialize(projectId, "spot-check", () =>
+      decideSpotCheck(this.ctx, this.deps.projects.get(projectId), itemId, req),
+    );
+  }
+
+  /** "File issue": the follow-up issue of a spot-check problem recorded without one. */
+  fileSpotCheckIssue(projectId: string, itemId: string): Promise<FactorySpotCheckResponse> {
+    return this.serialize(projectId, "spot-check issue", () =>
+      fileSpotCheckIssue(this.ctx, this.deps.projects.get(projectId), itemId),
+    );
+  }
+
+  /** Dismiss a failed item without an open PR: it is rejected with the reason. */
+  dismiss(
+    projectId: string,
+    itemId: string,
+    req: FactoryDismissRequest,
+    by: decisions.DecidedBy,
+  ): FactoryItem {
+    const item = decisions.dismiss(this.ctx, projectId, itemId, req, by);
+    this.soon(projectId);
+    return item;
+  }
+
+  /**
+   * Approve a feature's spec that waits for approval, or ask for changes to it; the loop sends the
+   * decision to the builder (`spec-approval.ts`).
+   */
+  async decideSpec(
+    projectId: string,
+    itemId: string,
+    req: FactorySpecDecisionRequest,
+  ): Promise<FactoryItem> {
+    const item = await decideSpec(this.ctx, projectId, itemId, req);
+    this.soon(projectId);
+    return item;
+  }
+
+  /** Forget one of the project's lessons: it leaves the briefs and is never learned again. */
+  forgetLesson(projectId: string, lessonId: string): FactoryLesson {
+    this.deps.projects.get(projectId);
+    return forgetLesson(this.ctx, projectId, lessonId);
   }
 
   // ------------------------------------------------------------ agents' reports (tools)
@@ -412,16 +648,20 @@ export class FactoryService {
     return res;
   }
 
-  /** `factory_plan_round`: the scout's review areas for this round. */
-  planRound(session: Session, req: FactoryPlanRoundRequest) {
+  /** `factory_plan_round`: the scout's review areas for this round; the next tick starts them. */
+  async planRound(session: Session, req: FactoryPlanRoundRequest) {
     const projectId = session.projectId ?? "";
-    return this.serialize(projectId, "plan round", () => planRound(this.ctx, session, req));
+    const res = await this.serializeReport(projectId, "plan round", () =>
+      planRound(this.ctx, session, req),
+    );
+    this.soon(projectId);
+    return res;
   }
 
   /** `factory_report_findings`: an area reviewer's findings. */
   async reportFindings(session: Session, findings: FactoryFinding[]) {
     const projectId = session.projectId ?? "";
-    const res = await this.serialize(projectId, "findings", () =>
+    const res = await this.serializeReport(projectId, "findings", () =>
       reportFindings(this.ctx, session, findings),
     );
     this.soon(projectId);
@@ -431,11 +671,29 @@ export class FactoryService {
   /** `factory_file_issue`: the scout files one piece of work. */
   async fileIssue(session: Session, req: FactoryFileIssueRequest) {
     const projectId = session.projectId ?? "";
-    const res = await this.serialize(projectId, "file issue", () =>
+    const res = await this.serializeReport(projectId, "file issue", () =>
       fileIssue(this.ctx, session, req),
     );
     this.soon(projectId);
     return res;
+  }
+
+  /**
+   * Whether new work can start on `provider` now and, if not, why and what fixes it ("Gemini
+   * CLI is too old (0.36.0, needs 0.68.0+): run `npm install -g @google/gemini-cli@latest`"):
+   * not offered by the runner, not installed, too old to run, signed out, at its usage limit or
+   * backed off after a provider failure (§10.1, Provider availability).
+   */
+  providerRunnable(provider: string): ProviderRunnable {
+    return this.ctx.sessions.runnable(provider);
+  }
+
+  /**
+   * `providerRunnable` for a person's Retry (§11.1): without the factory's back-off after its own
+   * sessions failed on the provider, and detected afresh before it says no.
+   */
+  providerRunnableNow(provider: string): Promise<ProviderRunnable> {
+    return this.ctx.sessions.runnableNow(provider);
   }
 
   /** Whether a session is a factory builder (it may report a reproduction or analysis). */
@@ -443,6 +701,18 @@ export class FactoryService {
     const s = this.deps.repo.find(sessionId)?.session;
     if (!s?.projectId || !isFactorySession(s)) return false;
     return this.data.items(s.projectId, ["building"]).some((i) => i.builderSessionId === s.id);
+  }
+
+  /**
+   * Before `create_pull_request`: throws `409 spec_not_approved` for a factory builder whose spec
+   * waits for a person's approval or is being revised at their request (`spec-approval.ts`), and
+   * `409 pr_merged` for the agent of an item whose PR already merged (`pr-gone.ts`).
+   */
+  assertMayOpenPr(sessionId: string): void {
+    const s = this.deps.repo.find(sessionId)?.session;
+    if (!s || !isFactorySession(s)) return;
+    assertSpecAllowsPr(this.ctx, s);
+    assertNoMergedPr(this.ctx, s);
   }
 
   /** Whether a session is the dark factory's scout. */
@@ -457,8 +727,15 @@ export class FactoryService {
     return s !== undefined && isFactorySession(s) && s.workKey.startsWith(LENS_WORK_KEY_PREFIX);
   }
 
-  submitReview(session: Session, verdict: ReviewVerdict) {
-    const { forward, ...res } = decisions.submitReview(this.ctx, session, verdict);
+  /**
+   * `factory_submit_review`. The verdict is settled (or refused, which throws) before this
+   * returns; its lessons are kept once GitHub shows who commented on the work (`keepLessons`).
+   */
+  submitReview(
+    session: Session,
+    verdict: ReviewVerdict,
+  ): Promise<Omit<decisions.ReviewOutcome, "forward">> {
+    const { forward, item, ...res } = decisions.submitReview(this.ctx, session, verdict);
     // A verdict that came after a revise round started: its findings go to the author.
     if (forward) {
       this.ctx.sessions
@@ -468,7 +745,9 @@ export class FactoryService {
         );
     }
     if (session.projectId) this.soon(session.projectId);
-    return res;
+    return keepLessons(this.ctx, item, verdict.lessons).then((kept) =>
+      decisions.withKeptLessons(res, kept),
+    );
   }
 
   /** `factory_allow_large_change`: the PM lets an item over the size limit merge. */
@@ -494,9 +773,64 @@ export class FactoryService {
     return haltProject(this.ctx, projectId);
   }
 
+  /**
+   * Begin a drain, or change the time limit of the one running. With nothing in flight the loop
+   * stops at once. A kill switch that is on already has nothing left to drain (it stays on).
+   * Outside the factory modes, or while the global kill switch is on, there is nothing a drain
+   * could do: 409 `drain_unavailable`, with the reason.
+   */
+  private async drain(
+    projectId: string,
+    limitMin: number | null | undefined,
+  ): Promise<KillSwitchResponse> {
+    const project = this.deps.projects.get(projectId);
+    if (!isFactoryMode(project.autonomyMode)) {
+      throw conflict(
+        "Only the software and dark factory finish their current work before stopping",
+        DRAIN_UNAVAILABLE,
+      );
+    }
+    if (this.deps.settings.get().factory.killSwitch) {
+      throw conflict(
+        "The global kill switch is on: every factory is stopped already",
+        DRAIN_UNAVAILABLE,
+      );
+    }
+    if (project.killSwitch) {
+      return { on: true, stoppedSessions: [], draining: false, inFlight: 0 };
+    }
+    const res = await this.serialize(projectId, "drain", async () => {
+      const started = await startDrain(this.ctx, projectId, limitMin);
+      const loop = this.data.saveLoop(await advanceDrain(this.ctx, project, started.loop));
+      return { loop, stoppedSessions: started.stoppedSessions };
+    });
+    this.soon(projectId);
+    const draining = res.loop.drain !== null;
+    return {
+      on: !draining,
+      stoppedSessions: res.stoppedSessions,
+      draining,
+      inFlight: drainStatus(this.ctx, projectId, res.loop)?.inFlight ?? 0,
+    };
+  }
+
+  /** Write the project's kill switch (a `project.updated` event) when it changes. */
+  private writeKillSwitch(projectId: string, on: boolean): void {
+    const project = this.deps.projects.get(projectId);
+    if (project.killSwitch === on) return;
+    const next = { ...project, killSwitch: on, updatedAt: new Date().toISOString() } as Project;
+    this.deps.store.append([
+      { type: "project.updated", sessionId: null, payload: { project: next } },
+    ]);
+  }
+
+  /** The switch is off: a stopped loop runs again and a drain is cancelled (a pause stays). */
   private resumeAfterKill(projectId: string): void {
     const loop = this.data.loopOrNew(projectId, this.ctx.now());
-    if (loop.state === "stopped") this.data.saveLoop({ ...loop, state: "idle" });
+    if (loop.state === "stopped" || loop.state === "draining" || loop.drain) {
+      const state = loop.state === "paused" ? "paused" : "idle";
+      this.data.saveLoop({ ...loop, state, drain: null });
+    }
     this.soon(projectId);
   }
 

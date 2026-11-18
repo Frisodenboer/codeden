@@ -1,11 +1,14 @@
 import type { FactoryItem, FactoryLoop, Project, Session } from "@codeden/contracts";
-import type { FactoryContext } from "./context";
+import { builderWanted, chooseAgent } from "./agent-choice";
+import { baseBranchOf, type FactoryContext } from "./context";
 import type { FactoryPr } from "./github-port";
 import { failItem } from "./outcomes";
+import { prGone } from "./pr-gone";
 import { REBASE_WHY, rebasePrompt } from "./prompts";
 import { type IntegratorTask, integratorPrompt } from "./prompts-integration";
 import { rebuild } from "./rebuild";
 import { owedRecheck, recheckOf, settleRecheck } from "./recheck";
+import { revertBlocked } from "./revert-blocked";
 import { isBusy } from "./sessions";
 import { claimSlot } from "./slots";
 import { FINISHED_STAGES } from "./store";
@@ -18,7 +21,8 @@ import { FINISHED_STAGES } from "./store";
  * when that head first appeared. The agent is the builder while its session exists (a message
  * resumes a failed one and brings an archived one and its worktree back): it has the context
  * and owns the PR's branch. Otherwise a fresh integrator session takes over the PR. After
- * `MAX_REBASE_ASKS` requests the work is rebuilt from the default branch instead.
+ * `MAX_REBASE_ASKS` requests the work is rebuilt from the default branch instead (a revert, which
+ * has nothing to rebuild, goes to the user: `revert-blocked.ts`).
  */
 
 /** Requests to rebase per conflict before the item is rebuilt. */
@@ -30,17 +34,24 @@ const HEAD = "head_";
 const RESTORE = "restore_";
 /** The head a conflict started on (`conflict_from_<sha>`), until the conflict is resolved. */
 const CONFLICT_FROM = "conflict_from_";
-/** `update_<sha>`: the merge queue asked GitHub to bring that head up to date. */
+/**
+ * `update_<sha>`: the factory asked GitHub to bring that head up to date (the merge queue, or a
+ * PR that waited for the default branch: `inherited-ci.ts`).
+ */
 export const UPDATE = "update_";
+/**
+ * `main_red_<sha>`: that head's red CI fails only what fails on the default branch
+ * (`inherited-ci.ts`).
+ */
+export const MAIN_RED = "main_red_";
 /** `refused_<sha>_<n>`: the n-th time GitHub refused to merge or update that head (`queue.ts`). */
 export const REFUSED = "refused_";
+/** `strict_<sha>`: GitHub refused to merge that head on its own CI; it takes the strict path. */
+export const STRICT = "strict_";
+/** When the merge queue last brought the PR up to date (any head): it merges as `retested`. */
+export const QUEUE_UPDATED = "queue_updated";
 
-/** The branch factory PRs target. */
-export function baseBranchOf(project: Project): string {
-  return project.kind === "github"
-    ? project.github.defaultBranch
-    : (project.defaultBranch ?? "main");
-}
+export { baseBranchOf };
 
 /** How many times the PR's agent was asked to rebase during the current conflict. */
 export function rebaseAsks(item: FactoryItem): number {
@@ -61,16 +72,22 @@ export function worktreeSettled(builder: Session): boolean {
 }
 
 /** The head commit the factory last saw on the item's PR (`head_<sha>`), if any. */
-export function trackedHead(item: FactoryItem): string | null {
+export function trackedHead(item: Pick<FactoryItem, "nudges">): string | null {
   const key = Object.keys(item.nudges).find((k) => k.startsWith(HEAD));
   return key ? key.slice(HEAD.length) : null;
 }
 
+/** When the factory first saw `sha` as the PR's head (`head_<sha>`); null when it didn't. */
+export function headSeenAt(item: Pick<FactoryItem, "nudges">, sha: string): string | null {
+  return item.nudges[`${HEAD}${sha}`] ?? null;
+}
+
 /**
  * The item's nudges for this verification pass: when the head was first seen (`head_<sha>`,
- * the start of its CI clock), its worktree restore request (`restore_<sha>`), the merge
- * queue's update request (`update_<sha>`) and GitHub's refusals to merge or update it
- * (`refused_<sha>_<n>`), with older heads' dropped; and the rebase requests,
+ * the start of its CI clock), its worktree restore request (`restore_<sha>`), the factory's
+ * update request (`update_<sha>`), red CI that is the default branch's (`main_red_<sha>`), a
+ * refused fast merge (`strict_<sha>`) and GitHub's
+ * refusals to merge or update it (`refused_<sha>_<n>`), with older heads' dropped; and the rebase requests,
  * which end once GitHub reports the PR mergeable (not while it is still working that out), so
  * the next conflict starts afresh.
  */
@@ -87,6 +104,8 @@ export function trackHead(
     (k.startsWith(HEAD) && k !== key) ||
     (k.startsWith(RESTORE) && k !== `${RESTORE}${sha}`) ||
     (k.startsWith(UPDATE) && k !== `${UPDATE}${sha}`) ||
+    (k.startsWith(MAIN_RED) && k !== `${MAIN_RED}${sha}`) ||
+    (k.startsWith(STRICT) && k !== `${STRICT}${sha}`) ||
     (k.startsWith(REFUSED) && !k.startsWith(`${REFUSED}${sha}_`));
   // Keeps the order of what stays, so an unchanged item isn't written again.
   const next: FactoryItem["nudges"] = {};
@@ -147,6 +166,7 @@ export function prAgent(ctx: FactoryContext, item: FactoryItem): Session | undef
  * Ask the PR's agent to rebase, counted as the next request of the current conflict (plus any
  * `also` nudges). Recorded once the message is delivered, so a failed send is retried. The
  * message brings an archived agent back; for finished work cleanup archives it again after.
+ * Nothing is sent for a PR that merged or closed since the step read it (`pr-gone.ts`).
  */
 async function askToRebase(
   ctx: FactoryContext,
@@ -157,6 +177,7 @@ async function askToRebase(
   note: string,
   also: string[] = [],
 ): Promise<void> {
+  if (prGone(ctx, item)) return;
   const ask = rebaseAsks(item) + 1;
   const at = ctx.now().toISOString();
   await ctx.sessions.message(agent.id, rebasePrompt(item, baseBranchOf(project), why, ask));
@@ -174,22 +195,34 @@ async function askToRebase(
  * A fresh integrator takes over the PR when the session that wrote it is gone: a worktree on
  * the PR's head branch, a brief with the issue, the PR description and the review history.
  * It becomes the item's PR agent, so the PR's later follow-ups (conflicts, CI, the audit, the
- * review's worktree) go to it. Waits for a free agent slot; true once it started. `marks` are
- * nudges recorded when it starts.
+ * review's worktree) go to it. Its provider and model are chosen as the item's builder's are
+ * (`chooseAgent`): a provider the factory backed off is skipped for an available one, and while
+ * none is available it waits with the waiting note, holding no slot. Then it waits for a free
+ * agent slot; true once it started. `marks` are nudges recorded when it starts. None starts for
+ * a PR that merged or closed since the step read it (`pr-gone.ts`).
  */
 export async function startIntegrator(
   ctx: FactoryContext,
   project: Project,
+  loop: FactoryLoop,
   item: FactoryItem,
   pr: FactoryPr,
   task: IntegratorTask,
   marks: string[],
 ): Promise<boolean> {
+  if (prGone(ctx, item)) return false;
   const base = baseBranchOf(project);
   const what =
     task === "conflicts"
       ? `Merge conflicts with ${base}`
       : "CI never started on its head and its author's session is gone";
+  const agent = chooseAgent(ctx, project, builderWanted(item, loop.tuning), "integration");
+  if ("waiting" in agent) {
+    if (item.note !== agent.waiting) {
+      ctx.store.updateItem(item.id, (i) => ({ ...i, note: agent.waiting }), { touch: false });
+    }
+    return false;
+  }
   if (!claimSlot(ctx, project, "repair", `repair:${item.id}`)) {
     ctx.store.updateItem(item.id, (i) => ({
       ...i,
@@ -206,6 +239,7 @@ export async function startIntegrator(
       base,
       task,
     ),
+    agent,
   );
   if (res.status !== "started") {
     ctx.store.updateItem(item.id, (i) => ({
@@ -215,11 +249,12 @@ export async function startIntegrator(
     return false;
   }
   const session = ctx.repo.find(res.sessionId)?.session;
+  const chosen = agent.provider === "auto" ? null : agent.provider;
   const at = ctx.now().toISOString();
   ctx.store.updateItem(item.id, (i) => ({
     ...i,
     builderSessionId: res.sessionId,
-    builderProvider: session?.provider ?? i.builderProvider,
+    builderProvider: session?.provider ?? chosen ?? i.builderProvider,
     note: `${what}: an integrator took the pull request over`,
     nudges: { ...i.nudges, ...Object.fromEntries(marks.map((k) => [k, at])) },
     // Finished work's integrator is archived again once its turn is over.
@@ -250,6 +285,11 @@ export async function advanceConflicting(
     return loop;
   }
   if (asked >= MAX_REBASE_ASKS) {
+    // A revert isn't rebuilt: the default branch stays red, and a person hears it once.
+    if (item.source === "revert") {
+      const why = `it still conflicts with ${branch} after ${asked} requests to resolve them`;
+      return revertBlocked(ctx, project, loop, item, why);
+    }
     return rebuild(
       ctx,
       project,
@@ -262,7 +302,8 @@ export async function advanceConflicting(
   const from = asked === 0 && item.stage === "verifying" && pr.headSha;
   const also = from ? [`${CONFLICT_FROM}${pr.headSha}`] : [];
   if (!agent) {
-    await startIntegrator(ctx, project, item, pr, "conflicts", [`${REBASE}${asked + 1}`, ...also]);
+    const marks = [`${REBASE}${asked + 1}`, ...also];
+    await startIntegrator(ctx, project, loop, item, pr, "conflicts", marks);
     return loop;
   }
   // A request to an agent between turns starts a turn: it waits for a free agent, after the

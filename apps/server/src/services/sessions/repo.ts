@@ -16,7 +16,21 @@ import {
   type WorkSummary,
   type WorkspaceRequest,
 } from "@codeden/contracts";
-import { and, asc, type Column, desc, eq, gt, inArray, lt, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  type Column,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import type { Db } from "../../db/client";
 import { rowToItemRecord, rowToSession, rowToTurn } from "../../db/rows";
 import { automationRuns, checkpoints, items, sessions, turns } from "../../db/schema";
@@ -25,6 +39,10 @@ import type { EventStore } from "../../events/store";
 import { notFound } from "../errors";
 import { ACTIVE_RUN_STATUSES, ACTIVE_SESSION_STATUSES } from "./conflicts";
 import type { ForkStart } from "./fork";
+import type { UnansweredStart } from "./unanswered-start";
+
+/** Session ids per query of `modelsOf`, so no query has too many parameters. */
+const ID_CHUNK = 500;
 
 /** A `file_edit` tool call. */
 export type FileEditCall = Extract<ToolCallItem, { toolKind: "file_edit" }>;
@@ -52,10 +70,30 @@ export type StoredStartMeta = SessionStartMeta & {
   /** A fork's workspace plan (§9): prepared before any start until the worktree exists. */
   forkStart?: ForkStart | null;
   /**
-   * A handoff's brief (§9) until a start delivers it: a first start that fails keeps it, and
-   * the next start sends it first, with the message that starts it.
+   * The workspace a start asked for (§9), until it is prepared: a first start that fails keeps
+   * it, and the next start (a message, a restart) prepares it first. A session never runs in the
+   * project folder in place of the worktree it asked for. Absent on sessions started before it
+   * existed, and on forks, which keep `forkStart`.
+   */
+  workspaceStart?: WorkspaceRequest | null;
+  /**
+   * A handoff's or a review's brief (§9) until a start delivers it: a first start that fails
+   * keeps it, and the next start sends it first, with the message that starts it.
    */
   handoffBrief?: UserInput | null;
+  /**
+   * The session was started or resumed on a provider that keeps its conversations out of its own
+   * apps' history (`capabilities.vendorHistory`). When a runner starts, its sweep archives such
+   * sessions' conversations that a crash or kill left listed (`ProviderHistoryService.sweep`).
+   * Older conversations stay for the user to hide (Settings > Providers).
+   */
+  vendorHistory?: boolean;
+  /**
+   * The last start failed only because the runner didn't answer it (`unanswered-start.ts`): no
+   * failure of the provider, and the session may still have opened. Cleared once a start or
+   * resume of it is answered.
+   */
+  startUnanswered?: UnansweredStart | null;
 };
 
 /**
@@ -133,6 +171,7 @@ export class SessionRepo {
     if (query.status?.length) conditions.push(inArray(sessions.status, query.status));
     if (query.workKey) conditions.push(eq(sessions.workKey, query.workKey));
     if (query.role) conditions.push(eq(sessions.role, query.role));
+    if (query.ids?.length) conditions.push(inArray(sessions.id, query.ids));
     return this.db
       .select()
       .from(sessions)
@@ -141,6 +180,24 @@ export class SessionRepo {
       .limit(1000)
       .all()
       .map(rowToSession);
+  }
+
+  /**
+   * The model of each of these sessions that exists (null: the provider's default), by id. Not
+   * capped like `list`: a session far down a busy project's list is still found.
+   */
+  modelsOf(ids: Iterable<string>): Map<string, string | null> {
+    const all = [...new Set(ids)];
+    const out = new Map<string, string | null>();
+    for (let i = 0; i < all.length; i += ID_CHUNK) {
+      const rows = this.db
+        .select({ id: sessions.id, model: sessions.model })
+        .from(sessions)
+        .where(inArray(sessions.id, all.slice(i, i + ID_CHUNK)))
+        .all();
+      for (const r of rows) out.set(r.id, r.model);
+    }
+    return out;
   }
 
   /**
@@ -156,6 +213,62 @@ export class SessionRepo {
       .where(
         or(sql`${key(sessions.cwd)} = ${target}`, sql`${key(sessions.worktreePath)} = ${target}`),
       )
+      .all()
+      .map(rowToSession);
+  }
+
+  /**
+   * A project's agent sessions in `status` that aren't archived, newest first. Not capped like
+   * `list` (whose cap archived sessions count toward): a one-time cleanup must see each one,
+   * however many sessions came after it.
+   */
+  unarchivedAgents(projectId: string, status: Session["status"][]): Session[] {
+    return this.db
+      .select()
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.projectId, projectId),
+          eq(sessions.role, "agent"),
+          inArray(sessions.status, status),
+          isNull(sessions.archivedAt),
+        ),
+      )
+      .orderBy(desc(sessions.createdAt))
+      .all()
+      .map(rowToSession);
+  }
+
+  /**
+   * Agent sessions whose worktree hasn't been removed, newest first: what the worktree cleanup
+   * sweep checks. Not capped like `list`: a session older than a thousand others is still swept.
+   */
+  withWorktrees(): Session[] {
+    return this.db
+      .select()
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.role, "agent"),
+          isNotNull(sessions.worktreePath),
+          isNull(sessions.worktreeRemovedAt),
+        ),
+      )
+      .orderBy(desc(sessions.createdAt))
+      .all()
+      .map(rowToSession);
+  }
+
+  /**
+   * Every agent session of a project, newest first. Not capped like `list`: archiving a project
+   * cleans up each one, however many sessions came after it.
+   */
+  agentsOf(projectId: string): Session[] {
+    return this.db
+      .select()
+      .from(sessions)
+      .where(and(eq(sessions.projectId, projectId), eq(sessions.role, "agent")))
+      .orderBy(desc(sessions.createdAt))
       .all()
       .map(rowToSession);
   }

@@ -2,10 +2,14 @@ import type { FactoryItem, FactoryLoop, Project } from "@codeden/contracts";
 import { errorMessage } from "../errors";
 import { failedChecks, notAuthorFixable } from "./checks";
 import { type FactoryContext, factoryNotice } from "./context";
+import { stopBeforeAgentTurn } from "./item-budget";
 import { failItem, markStuck } from "./outcomes";
+import { prGone } from "./pr-gone";
 import { fixPrompt, tooLargePrompt } from "./prompts";
 import { MERGE_QUEUED } from "./queue";
 import { repairSlot } from "./rebase";
+import { reviseRoundsAllowed } from "./rereview";
+import { revertBlocked } from "./revert-blocked";
 
 /**
  * Failed merge checks (§10.1, Review and revise): a revise round when one is allowed, the
@@ -44,17 +48,29 @@ export async function handleFailure(
   /** The base branch, when the PR also has merge conflicts with it. */
   conflictsWith: string | null = null,
 ): Promise<FactoryLoop> {
+  // A PR that merged or closed since the step read it needs no revise round, and isn't failed.
+  if (prGone(ctx, item)) return loop;
   const failed = failedChecks(item.checks);
+  // CI red on a revert too: the default branch can't be fixed by merging it (`revert-blocked.ts`).
+  const ciRed = failed.find((c) => c.name === "ci" && !notAuthorFixable(c));
+  if (item.source === "revert" && ciRed) {
+    const names = ciRed.detail?.replace(/^CI failed: /, "") ?? "";
+    return revertBlocked(ctx, project, loop, item, `CI failed on the revert too (${names})`);
+  }
   // A revise round can't make work smaller without cutting scope: the PM splits or allows it.
   if (failed.some((c) => c.name === "size")) return tooLarge(ctx, project, loop, item);
   const builder = item.builderSessionId ? ctx.repo.find(item.builderSessionId)?.session : undefined;
   const fixable =
     failed.some((c) => !notAuthorFixable(c)) &&
-    item.attempts < loop.tuning.maxFixAttempts &&
+    // An automatic re-review of a stopped PR brings one more round (`rereview.ts`).
+    item.attempts < reviseRoundsAllowed(item, loop.tuning.maxFixAttempts) &&
     builder !== undefined &&
     builder.status !== "stopped" &&
     item.review?.verdict !== "reject";
   if (fixable && builder) {
+    // A revise round is an agent turn: an item over its spend cap stops before it.
+    const stopped = await stopBeforeAgentTurn(ctx, project, loop, item);
+    if (stopped) return stopped;
     // The round wakes a builder between turns: it waits for a free agent, after the reviews
     // (`slots.ts`), staying in verification with its failed checks until then.
     if (!repairSlot(ctx, project, item, builder)) {
@@ -92,6 +108,10 @@ export async function handleFailure(
   if (failed.length > 0 && failed.every(notAuthorFixable)) return ciNeverStarted(ctx, loop, item);
   const reason =
     failed.map((c) => `${c.name}: ${c.detail ?? "failed"}`).join("; ") || "Merge checks failed";
+  if (item.source === "revert") {
+    const why = `its merge checks failed (${reason})`;
+    return revertBlocked(ctx, project, loop, item, why);
+  }
   const next = failItem(ctx, loop, item, reason);
   if (item.pr) {
     await ctx.github

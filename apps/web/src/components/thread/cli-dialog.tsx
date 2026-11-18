@@ -1,6 +1,7 @@
 import type { Session } from "@codeden/contracts";
 import { TerminalSquare } from "lucide-react";
 import { useState } from "react";
+import { TerminalView } from "@/components/on-demand";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -10,7 +11,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { TerminalView } from "@/components/workbench/terminal-view";
 
 /** The real CLI for each provider that has one CodeBench can resume into. */
 const CLIS: Record<string, { name: string; bin: string; resume: string }> = {

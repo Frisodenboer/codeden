@@ -5,11 +5,16 @@ import {
   McpServerTestResult,
   McpStdioEnv,
 } from "../agent-config-mcp-test";
+import { CHECK_OUTPUT_LIMIT } from "../checks";
 import { AutonomyLevel, Id, ProviderId, ReasoningEffort } from "../common";
+import { UnpushedWork } from "../execution";
 import { UserInput } from "../input";
-import { ProjectConfigFile } from "../project-config";
+import { CHECK_MAX_TIMEOUT_SEC, ProjectConfigFile } from "../project-config";
 import { ProviderInfo, ProviderStatus, RuntimeResponse, SessionOptions } from "../provider";
+import { ProviderHistoryCommandResults, ProviderHistoryCommands } from "../provider-history";
 import { BrowserCommandResults, BrowserCommands } from "./browser";
+import { BrowserFormCommandResults, BrowserFormCommands } from "./browser-forms";
+import { GitCredential, WorkspaceFsCommandResults, WorkspaceFsCommands } from "./workspace-fs";
 
 /** Terminal (node-pty) id, unique per runner. */
 export const PtyId = z.string().min(1).max(100);
@@ -53,6 +58,11 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     name: z.literal("runner.configure"),
     /** Where the local MCP proxy forwards to (the server's `/mcp`); `null` disables it. */
     mcpUpstreamUrl: z.url().nullable(),
+    /**
+     * Forward the proxy's requests over this connection instead (`mcp.request` frames, for a
+     * runner that can't reach the server's loopback); `mcpUpstreamUrl` is then `null`.
+     */
+    mcpLink: z.boolean().optional(),
   }),
   /** Exit the runner process after closing sessions and terminals. */
   z.object({ name: z.literal("runner.shutdown") }),
@@ -98,33 +108,65 @@ export const RunnerCommand = z.discriminatedUnion("name", [
      */
     upTo: z.string().min(1).optional(),
   }),
-  /** Create or reuse the working directory for a session (worktree + setup commands). */
-  z.object({
-    name: z.literal("workspace.prepare"),
-    sessionId: Id,
-    repoPath: z.string().min(1),
-    strategy: z.enum(["worktree", "repo_root", "existing"]),
-    /** Target directory for `worktree` / `existing`. */
-    path: z.string().optional(),
-    branch: z.string().optional(),
-    baseRef: z.string().optional(),
-    setupCommands: z.array(z.string()).default([]),
-    /** Used for the default worktree path `<home>/wt/<projectSlug>/<sessionShort>`. */
-    projectSlug: z
-      .string()
-      .regex(/^[a-z0-9][a-z0-9-]{0,39}$/)
-      .optional(),
-    /** `git fetch origin` before branching (when an `origin` remote exists). */
-    fetch: z.boolean().optional(),
-    /** Run `.codeden/project.json` `setup` commands before `setupCommands`. Default true. */
-    runProjectSetup: z.boolean().optional(),
-    /**
-     * A forked session's starting point: once a new worktree is created, its files are made to
-     * match this checkpoint of another session (as uncommitted changes on top of the branch)
-     * before setup commands run. Ignored when the worktree already existed.
-     */
-    restoreCheckpoint: z.object({ sessionId: Id, index: CheckpointIndex }).optional(),
-  }),
+  /** `provider.history.*` (`capabilities.vendorHistory`), defined in `../provider-history`. */
+  ...ProviderHistoryCommands,
+  /**
+   * Create or reuse the working directory for a session (worktree or clone, then setup
+   * commands). `clone` is for a runner that doesn't share the server's disk (a sandbox,
+   * `docs/remote-runners.md` §9.1): the runner clones `remoteUrl` into a folder it chooses,
+   * `<runnerHome>/ws/<sessionShort>`, and returns it as `cwd`; no `repoPath` or `path` is sent.
+   */
+  z
+    .object({
+      name: z.literal("workspace.prepare"),
+      sessionId: Id,
+      /** The project's folder on the runner's machine; required except for `clone`. */
+      repoPath: z.string().min(1).optional(),
+      strategy: z.enum(["worktree", "repo_root", "existing", "clone"]),
+      /** Target directory for `worktree` / `existing`. */
+      path: z.string().optional(),
+      branch: z.string().optional(),
+      baseRef: z.string().optional(),
+      setupCommands: z.array(z.string()).default([]),
+      /** Used for the default worktree path `<home>/wt/<projectSlug>/<sessionShort>`. */
+      projectSlug: z
+        .string()
+        .regex(/^[a-z0-9][a-z0-9-]{0,39}$/)
+        .optional(),
+      /** `git fetch origin` before branching (when an `origin` remote exists). */
+      fetch: z.boolean().optional(),
+      /** Run `.codeden/project.json` `setup` commands before `setupCommands`. Default true. */
+      runProjectSetup: z.boolean().optional(),
+      /**
+       * The `.codeden/project.json` setup command lists a person has seen (§9 setup scripts):
+       * the project folder's own, and the ones the user allowed. When given, a new workspace's
+       * project setup runs only when it equals one of them, command for command; otherwise it
+       * is held (not run) and returned as `heldSetup`. Omitted: project setup runs as it is.
+       */
+      seenSetups: z.array(z.array(z.string())).optional(),
+      /**
+       * A forked session's starting point: once a new worktree is created, its files are made to
+       * match this checkpoint of another session (as uncommitted changes on top of the branch)
+       * before setup commands run. Ignored when the worktree already existed. Not supported
+       * with `clone` (`unsupported`).
+       */
+      restoreCheckpoint: z.object({ sessionId: Id, index: CheckpointIndex }).optional(),
+      /** `clone`: the repository to clone (the project's `origin`). */
+      remoteUrl: z.string().min(1).max(2048).optional(),
+      /** `clone`: a shallow clone of this many commits. */
+      depth: z.int().positive().optional(),
+      /** `clone` and `fetch`: the credential for that git operation only (§9.2). */
+      credential: GitCredential.optional(),
+    })
+    .superRefine((cmd, ctx) => {
+      if (cmd.strategy === "clone" ? !cmd.remoteUrl : !cmd.repoPath) {
+        ctx.addIssue({
+          code: "custom",
+          path: [cmd.strategy === "clone" ? "remoteUrl" : "repoPath"],
+          message: cmd.strategy === "clone" ? "clone needs remoteUrl" : "repoPath is required",
+        });
+      }
+    }),
   /**
    * Remove a session worktree (and optionally its branch). Idempotent: a missing path, or a
    * half-deleted folder under `<home>/wt/<project>/<session>` that is no longer a git worktree,
@@ -157,6 +199,12 @@ export const RunnerCommand = z.discriminatedUnion("name", [
   /** Inject input into the running turn (requires `capabilities.steer`). */
   z.object({ name: z.literal("session.steer"), sessionId: Id, input: UserInput }),
   z.object({ name: z.literal("session.interrupt"), sessionId: Id }),
+  /**
+   * Compact the conversation now, as a turn of its own (`capabilities.compact`): the provider
+   * summarizes its history to free up context. `turn_running` while a turn runs, `unsupported`
+   * when the provider can't compact on demand.
+   */
+  z.object({ name: z.literal("session.compact"), sessionId: Id }),
   /** Answer an approval request or user question. */
   z.object({
     name: z.literal("session.respond"),
@@ -201,8 +249,33 @@ export const RunnerCommand = z.discriminatedUnion("name", [
   z.object({ name: z.literal("pty.close"), ptyId: PtyId }),
   /** Scrollback and state of a terminal, for (re)attaching a view. */
   z.object({ name: z.literal("pty.attach"), ptyId: PtyId }),
-  /** `browser.*` (§12.2), defined in `./browser`. */
+  /** `browser.*` (§12.2), defined in `./browser`; `<select>` menus and file inputs in `./browser-forms`. */
   ...BrowserCommands,
+  ...BrowserFormCommands,
+  /**
+   * Run one of a session's project checks (§9 Project checks) in its working directory and
+   * report how it ended, with the end of its combined output. One check runs per session at a
+   * time; `check.cancel` and `session.stop` kill it. Fails with `cwd_missing` when the folder is
+   * gone and `check_running` when the session already runs one.
+   */
+  z.object({
+    name: z.literal("check.run"),
+    sessionId: Id,
+    cwd: z.string().min(1),
+    command: z.string().min(1),
+    /** Kill the command's process tree after this long. */
+    timeoutMs: z
+      .int()
+      .positive()
+      .max(CHECK_MAX_TIMEOUT_SEC * 1000),
+    /**
+     * Add `CI=true` to its environment as agent sessions get it (§4.2): a `CI` the runner's own
+     * environment sets is kept. Default true; false (`Project.agentCiEnv` off) adds nothing.
+     */
+    ciEnv: z.boolean().optional(),
+  }),
+  /** Kill the session's running check, if any (`cancelled` says whether one ran). */
+  z.object({ name: z.literal("check.cancel"), sessionId: Id }),
   /** Snapshot the worktree into `refs/codeden/checkpoints/<session>/<n>` (§9). */
   z.object({
     name: z.literal("git.checkpoint"),
@@ -211,6 +284,11 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     index: z.int().nonnegative(),
   }),
   z.object({ name: z.literal("git.status"), cwd: z.string() }),
+  /**
+   * What exists only in this clone (`UnpushedWork`): uncommitted changes, commits no remote has
+   * and stashes. Asked before a container's clone is deleted (#337).
+   */
+  z.object({ name: z.literal("git.unpushed"), cwd: z.string() }),
   /** Unified diff `fromRef..toRef`; without `toRef`, against the working tree incl. untracked files. */
   z.object({
     name: z.literal("git.diff"),
@@ -240,6 +318,8 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     /** Set the upstream (`-u`). Default true. */
     setUpstream: z.boolean().optional(),
     forceWithLease: z.boolean().optional(),
+    /** The credential for this push only (§9.2); a local runner uses the user's own git setup. */
+    credential: GitCredential.optional(),
   }),
   z.object({
     name: z.literal("checkpoint.list"),
@@ -288,6 +368,8 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     /** Default `MCP_TEST_DEFAULT_TIMEOUT_MS`. */
     timeoutMs: z.int().positive().max(MCP_TEST_MAX_TIMEOUT_MS).optional(),
   }),
+  /** `fs.*` and `transfer.*` (`docs/remote-runners.md` §10), defined in `./workspace-fs`. */
+  ...WorkspaceFsCommands,
 ]);
 export type RunnerCommand = z.infer<typeof RunnerCommand>;
 export type RunnerCommandName = RunnerCommand["name"];
@@ -322,6 +404,7 @@ export const RunnerCommandResults = {
   }),
   "provider.oneShot": z.object({ text: z.string(), model: z.string() }),
   "provider.fork": z.object({ resumeToken: z.string().min(1) }),
+  ...ProviderHistoryCommandResults,
   "workspace.prepare": z.object({
     cwd: z.string(),
     branch: z.string().nullable(),
@@ -345,7 +428,31 @@ export const RunnerCommandResults = {
         }),
       )
       .optional(),
+    /**
+     * Project setup that matched none of `seenSetups`, so it did not run: its commands, and the
+     * last commit that changed `.codeden/project.json` in the workspace (short sha and subject,
+     * null when git can't tell). Absent when project setup ran, or there was none.
+     */
+    heldSetup: z
+      .object({
+        commands: z.array(z.string()),
+        commit: z.string().nullable(),
+        subject: z.string().nullable(),
+      })
+      .optional(),
   }),
+  "check.run": z.object({
+    /** Null when it was killed (timed out, cancelled) or couldn't start. */
+    exitCode: z.int().nullable(),
+    timedOut: z.boolean(),
+    cancelled: z.boolean(),
+    durationMs: z.int().nonnegative(),
+    /** The end of its combined output, at most `CHECK_OUTPUT_LIMIT` characters. */
+    output: z.string().max(CHECK_OUTPUT_LIMIT),
+    /** The output was longer than `output`. */
+    truncated: z.boolean(),
+  }),
+  "check.cancel": z.object({ cancelled: z.boolean() }),
   "workspace.remove": z.object({
     removed: z.boolean(),
     /** A forced removal deleted uncommitted changes (absent from older runners). */
@@ -355,6 +462,7 @@ export const RunnerCommandResults = {
   "session.send": Empty,
   "session.steer": Empty,
   "session.interrupt": Empty,
+  "session.compact": Empty,
   "session.respond": Empty,
   "session.stop": Empty,
   "session.configure": Empty,
@@ -372,6 +480,7 @@ export const RunnerCommandResults = {
     exitCode: z.int().nullable(),
   }),
   ...BrowserCommandResults,
+  ...BrowserFormCommandResults,
   "git.checkpoint": z.object({ ref: z.string(), commit: z.string() }),
   "git.status": z.object({
     branch: z.string().nullable(),
@@ -379,6 +488,7 @@ export const RunnerCommandResults = {
     behind: z.int().nonnegative(),
     files: z.array(z.object({ path: z.string(), status: z.string() })),
   }),
+  "git.unpushed": UnpushedWork,
   "git.diff": z.object({ diff: z.string(), files: z.array(DiffFileStat).optional() }),
   "git.branches": z.object({
     current: z.string().nullable(),
@@ -420,6 +530,7 @@ export const RunnerCommandResults = {
     ),
   }),
   "mcp.test": McpServerTestResult,
+  ...WorkspaceFsCommandResults,
 } satisfies Record<RunnerCommandName, z.ZodType>;
 
 /** Result type of a command: `RunnerCommandResult<"session.start">`. */

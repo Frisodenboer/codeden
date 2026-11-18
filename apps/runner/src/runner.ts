@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   CODEDEN_VERSION,
   RUNNER_PROTOCOL_VERSION,
+  type RunnerBackendId,
   type RunnerEvent,
   type RunnerLock,
   type RunnerStream,
@@ -30,16 +31,21 @@ import { connectionHandlers, type ServerConnection } from "./connection";
 import { DeltaBatcher, type DeltaBatcherOptions } from "./delta-batcher";
 import { Journal } from "./journal";
 import { assertSingleInstance, removeOwnLock } from "./lock";
+import { LinkMcpUpstream } from "./mcp/link-upstream";
 import { HttpMcpUpstream, handleMcpRequest, type McpUpstream } from "./mcp/proxy";
 import { ProcessSupervisor } from "./process/supervisor";
 import { TerminalHost } from "./pty/terminal-host";
 import { SessionHost } from "./session-host";
 import { replaceFileSync } from "./util/replace-file";
+import { CheckRunner } from "./workspace/checks";
+import { WorkspaceFsHost } from "./workspace/fs";
 import { emptyTrash } from "./workspace/trash";
 
 export interface StartRunnerOptions {
   /** CodeDen data directory; the runner uses `<home>/runner/` and `<home>/wt/`. */
   home: string;
+  /** Where this runner runs, reported to the server in `welcome`. Default `local`. */
+  backend?: RunnerBackendId;
   /** Load the scripted Fake provider (development and tests). */
   enableFakeProvider?: boolean;
   /** Extra adapters (tests). */
@@ -142,6 +148,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   let mcpUpstream: McpUpstream | undefined = opts.mcpUpstreamUrl
     ? new HttpMcpUpstream(opts.mcpUpstreamUrl)
     : undefined;
+  // MCP over the server connection, for a runner that can't reach the server's loopback (§11).
+  const mcpLink = new LinkMcpUpstream({ channel: () => attached });
   let port = 0;
 
   let stopped = false;
@@ -169,10 +177,12 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   // Chromium launches lazily on the first `browser.*` command (§12.2).
   const browserManager = opts.browser ?? new BrowserManager({ stream, log });
   const browser = createBrowserCommandHandlers({ manager: browserManager });
+  const files = new WorkspaceFsHost(opts.home);
   const finish = () => void close().then(() => opts.onShutdown?.());
 
   const core: RunnerCore = {
     home: opts.home,
+    backend: opts.backend ?? "local",
     version,
     journal,
     host,
@@ -180,6 +190,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     supervisor,
     registry,
     browser,
+    files,
+    checks: new CheckRunner(supervisor),
     startedAt: new Date().toISOString(),
     emit,
     log,
@@ -194,10 +206,11 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         drainExit = host.drain(timeoutMs ?? DEFAULT_DRAIN_TIMEOUT).then(finish);
       }
     },
-    configureMcp: (url) => {
-      mcpUpstream = url ? new HttpMcpUpstream(url) : undefined;
-      return url ? `http://127.0.0.1:${port}/mcp` : null;
+    configureMcp: ({ url, link }) => {
+      mcpUpstream = link ? mcpLink : url ? new HttpMcpUpstream(url) : undefined;
+      return mcpUpstream ? `http://127.0.0.1:${port}/mcp` : null;
     },
+    mcpResponse: (from, frame) => mcpLink.receive(from, frame),
     shutdown: () => {
       setTimeout(finish, 50);
     },
@@ -231,6 +244,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         (conn) => {
           connections.delete(conn);
           if (attached === conn) attached = undefined;
+          // Agents' MCP requests that went out on it get no answer now: fail them.
+          mcpLink.closed(conn);
         },
         (conn) => {
           // A newer server connection replaces the previous one.
@@ -286,6 +301,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       await host.closeAll();
       await Promise.all(registry.list().map((a) => a.dispose?.().catch(() => undefined)));
       await terminals.closeAll();
+      files.closeAll();
       await browserManager.shutdown().catch((error: unknown) => log(`browser: ${String(error)}`));
       await supervisor.killAll(opts.sweepDescendants ?? false);
       for (const conn of connections) conn.close("runner stopping");

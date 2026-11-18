@@ -1,20 +1,13 @@
 import type { FactoryStatus, Project } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import {
-  AlertTriangle,
-  Factory,
-  Gamepad2,
-  Maximize,
-  Minimize,
-  Play,
-  UserRound,
-  X,
-} from "lucide-react";
+import { AlertTriangle, Factory, Maximize, Minimize, Play, UserRound, X } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { ExperimentalBadge } from "@/components/factory/autonomy-dialog";
+import { DrainChip } from "@/components/factory/drain-chip";
 import { FactoryRunButtons } from "@/components/factory/factory-actions";
+import { FactoryGuideButton } from "@/components/factory/factory-guide";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { LOOP_LABEL, MODE_LABEL } from "@/components/factory/meta";
 import { WipChip } from "@/components/factory/wip-chip";
@@ -22,7 +15,8 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
 import { cn } from "@/lib/utils";
-import type { PixelMode } from "./pixel/use-pixel-mode";
+import type { ViewMode } from "./view-mode";
+import { ViewModeToggle } from "./view-mode-toggle";
 
 /** Browser full screen for the view (in the desktop app too; F11 there does the same). */
 function useFullscreen() {
@@ -52,6 +46,7 @@ function LoopChip({ f }: { f: FactoryStatus }) {
       : f.loopState === "paused"
         ? f.pausedReason
         : null;
+  if (f.drain && !stopped) return <DrainChip f={f} />;
   return (
     <span
       className={cn(
@@ -107,13 +102,16 @@ export function ViewHeader({
   f,
   needsPerson,
   failed,
-  pixel,
+  view,
+  storeys,
 }: {
   project: Project;
   f: FactoryStatus;
   needsPerson: number;
   failed: number;
-  pixel: PixelMode;
+  view: ViewMode;
+  /** Floor mode's storey tabs, beside the mode toggle (a dark factory only). */
+  storeys?: ReactNode;
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -161,25 +159,21 @@ export function ViewHeader({
         />
       </div>
       <div className="ml-auto flex flex-wrap items-center gap-1">
-        {f.loopState === "paused" && !stopped && (
+        {f.loopState === "paused" && !stopped && !f.drain && (
           <Button size="sm" onClick={() => resume.mutate()} disabled={resume.isPending}>
             <Play /> Resume
           </Button>
         )}
         <FactoryRunButtons f={f} stopped={stopped} />
-        <KillSwitchButton scope={{ projectId: f.projectId }} on={f.killSwitch} />
-        {pixel.available && (
-          <Button
-            size="sm"
-            variant={pixel.on ? "secondary" : "ghost"}
-            onClick={() => pixel.set(!pixel.on)}
-            aria-pressed={pixel.on}
-            title="A pixel-art scene of the factory at work, instead of the board"
-            data-testid="factory-view-pixel"
-          >
-            <Gamepad2 /> Pixel mode
-          </Button>
-        )}
+        <KillSwitchButton
+          scope={{ projectId: f.projectId }}
+          on={f.killSwitch}
+          drain={f.drain}
+          paused={f.loopState === "paused"}
+        />
+        <FactoryGuideButton />
+        {storeys}
+        {view.available && <ViewModeToggle view={view} />}
         {full.supported && (
           <Button
             size="sm"

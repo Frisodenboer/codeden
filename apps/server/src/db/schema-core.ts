@@ -9,10 +9,13 @@ import type {
   GitHubRepo,
   Item,
   JsonValue,
+  McpServerState,
   ProjectRemoteWarning,
   QueueSender,
+  SessionChecks,
   SessionResult,
   StartedBy,
+  TurnKind,
   Usage,
   UserInput,
   WorkProgress,
@@ -56,8 +59,13 @@ export const projects = sqliteTable(
     name: text("name").notNull(),
     slug: text("slug").notNull(),
     path: text("path").notNull(),
+    /** The folder is a git repository (`Project.isGitRepo`); server start detects it again. */
+    isGitRepo: integer("is_git_repo", { mode: "boolean" }).notNull().default(true),
     defaultBranch: text("default_branch"),
     defaultProvider: text("default_provider"),
+    /** Default model and effort on `default_provider` for new sessions (#261). */
+    defaultModel: text("default_model"),
+    defaultEffort: text("default_effort"),
     autonomy: text("autonomy"),
     autonomyMode: text("autonomy_mode").notNull().default("assisted"),
     visionPath: text("vision_path").notNull().default(".codeden/VISION.md"),
@@ -66,6 +74,10 @@ export const projects = sqliteTable(
     timezone: text("timezone"),
     /** Agent sessions run with `CI=true` (§4.2); the migration keeps it on for every project. */
     agentCiEnv: integer("agent_ci_env", { mode: "boolean" }).notNull().default(true),
+    /** Where new agent sessions run (`Project.execution.backend`); `local` for older projects. */
+    executionBackend: text("execution_backend", { enum: ["local", "docker"] })
+      .notNull()
+      .default("local"),
     pinned: integer("pinned", { mode: "boolean" }).notNull().default(false),
     /** Manual list position (§13); the migration backfills it from the alphabetical order. */
     sortOrder: integer("sort_order").notNull().default(0),
@@ -97,6 +109,8 @@ export const sessions = sqliteTable(
     effort: text("effort"),
     autonomy: text("autonomy").notNull(),
     planMode: integer("plan_mode", { mode: "boolean" }).notNull().default(false),
+    /** The project's checks frozen at creation and the checks loop setting (`Session.checks`). */
+    checks: json<SessionChecks>("checks"),
     status: text("status").notNull(),
     cwd: text("cwd").notNull(),
     worktreePath: text("worktree_path"),
@@ -121,6 +135,10 @@ export const sessions = sqliteTable(
     startMeta: json<StoredStartMeta>("start_meta"),
     /** Structured result from the agent's `finish` tool. */
     result: json<SessionResult>("result"),
+    /** Why the provider last refused to open the session (`Session.startError`). */
+    startError: json<ErrorInfo>("start_error"),
+    /** The MCP servers' live state as the provider last reported it (`Session.mcpServers`). */
+    mcpServers: json<McpServerState[]>("mcp_servers"),
   },
   (t) => [
     index("sessions_project").on(t.projectId),
@@ -158,6 +176,8 @@ export const turns = sqliteTable(
     usage: json<Usage>("usage"),
     /** The provider's fork point at the end of the turn (`forkPoint` on its end event, §9). */
     forkPoint: text("fork_point"),
+    /** What the turn was for (`TurnKind`, from its `turn.started`); null: `work`. */
+    kind: text("kind").$type<TurnKind>(),
   },
   (t) => [primaryKey({ columns: [t.sessionId, t.id] })],
 );
@@ -200,6 +220,8 @@ export const inboxItems = sqliteTable(
     issue: json<GitHubIssueRef>("issue"),
     pr: json<GitHubPrRef>("pr"),
     automationRunId: text("automation_run_id"),
+    /** How many times it happened (`InboxItem.attempts`): a failed run counts each retry. */
+    attempts: integer("attempts").notNull().default(1),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
     resolvedAt: text("resolved_at"),
@@ -222,6 +244,8 @@ export const automations = sqliteTable("automations", {
   workKey: text("work_key"),
   /** `user` (or null), `pm` or `import`. */
   createdBy: text("created_by").$type<NonNullable<Automation["createdBy"]>>(),
+  /** The permission level a person last approved: a level or `default`; null until then. */
+  approvedAutonomy: text("approved_autonomy").$type<NonNullable<Automation["approvedAutonomy"]>>(),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });

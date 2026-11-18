@@ -4,7 +4,7 @@ Everything an agent touches sits next to its chat. Open the right panel with **C
 
 | Tab | Shortcut | What's there |
 |---|---|---|
-| Diff | Alt+1 | Session, uncommitted and per-turn diffs, file restore, commit and push |
+| Diff | Alt+1 | Session, uncommitted and per-turn diffs, comparison with a fork or its source, file restore, commit and push |
 | Files | Alt+2 | The worktree's file tree and a file viewer |
 | Browser | Alt+3 | The session's browser, shared with the agent |
 | Terminal | Alt+4 | Terminals in the worktree |
@@ -24,7 +24,7 @@ Everything an agent touches sits next to its chat. Open the right panel with **C
 - Text, pasted images and file attachments.
 - `@` to mention files, `/` for commands and skills.
 - Pickers for **provider**, **model** and **reasoning effort**, plus the session's **Permissions** (Read-only, Supervised, Auto or Full; see [Security](security.md#permissions)). Model and effort can be changed mid-session; they apply from the next turn. Permissions can be changed too: the level is saved on the session and applies from the next tool call on Claude Code, OpenCode, Cursor and Gemini CLI, and from the next turn on Codex (the composer tells you which).
-- **Plan** (agent sessions, on providers with a plan mode: Claude Code, Cursor and Gemini CLI today): the agent explores and proposes a plan before it changes anything. Turn it on in the composer, in a new session before its first message or any time after. The plan arrives as a card: **Approve plan** and the agent implements it with the session's permissions, or **Keep planning** with a note on what to change. While it plans, edits and writing commands are refused (see [Security](security.md#plan-mode)).
+- **Plan** (agent sessions, on providers with a plan mode: Claude Code, Cursor and Gemini CLI today): the agent explores and proposes a plan before it changes anything. Turn it on in the composer, in a new session before its first message or any time after. The plan arrives as a card: **Approve plan** and the agent implements it with the session's permissions, or **Keep planning** with a note on what to change. While it plans, edits and writing commands are refused (see [Security](security.md#plan-mode)). On Codex and OpenCode, Plan is disabled, and hovering, focusing or tapping it says why. In a new session, Plan you turned on stays chosen while you try such a provider (struck through, since it is off there) and is on again when you switch back to one that can plan.
 - **Your own models in the picker:** star models to pin them to Favourites, hide the ones you never use, and add **custom model ids** a provider doesn't list yet (Settings › Providers › Custom models). A custom id is marked *Custom*, gets the effort levels of the provider's default model, and is sent to the provider unchanged; if the provider doesn't know it, the turn fails with the provider's error.
 - **While a turn runs:** Enter **queues** your message for when it ends. With providers that support it, you can **steer** instead, injecting the message into the running turn.
 - **Stop** the running turn with **Ctrl/Cmd+.**.
@@ -44,8 +44,21 @@ At the end of every turn the runner snapshots the worktree into a hidden ref, `r
 - **Uncommitted:** what's not committed yet.
 - **Per turn:** exactly what one turn changed.
 - **Restore:** put files (one, or all of them) back to the session's starting point or to the state before a turn.
+- **Compare with:** how this session's code differs from a related session's (see below).
 
 The **git bar** at the top shows the branch, ahead/behind and the uncommitted count, with **Commit** and **Push**. In a GitHub project it also has **Open PR**, which asks the agent to open a pull request for the session's work (sent now, or queued behind a running turn). Once the session has an open PR, the button becomes **PR #N** and opens the Issue / PR tab. A successful push offers the same next step in its notification. **Open PR** is shown for sessions you started on their own branch; read-only and archived sessions don't get it, and sessions a PM, automation or the factory started open their own pull requests.
+
+### Compare with another session
+
+Forked a session, or handed it off, to try a second approach? Compare the two without leaving CodeDen. Open the Diff panel's view menu (the button that says **All changes**). Under **Compare with** it lists:
+
+- the session this one was forked or handed off from (**source**);
+- the sessions forked or handed off from this one (**fork**, **hand-off**);
+- the other forks and hand-offs of its source (**sibling**).
+
+Pick one. `−` lines are the other session's code as of its last turn, `+` lines this session's files as they are now, uncommitted changes included. A legend under the toolbar names both sides and links to the other session. "Same code as …" means nothing differs. The comparison is read-only: it has no **Restore** and no line comments. Pick **All changes** to go back.
+
+The other session's code comes from its latest turn checkpoint, so it still works after that session is archived. Only sessions of the same project that run on the same runner can be compared.
 
 ### Comment on lines
 
@@ -68,7 +81,7 @@ Want to try a second approach without losing the first? Open the session's **⋯
 - **Same agent.** It keeps the provider, model, effort, permissions and linked issue. Its pull request targets the same base branch. If the original is still planning, the fork keeps planning too, and implements once you approve its own plan.
 - **Original unchanged.** Nothing about the original session changes. Both can carry on side by side.
 
-The fork's header shows **Fork of …** with a link back, and **Details** shows where it was forked from. Fork is offered when the provider supports it (Claude and Codex do). It's available once the session has had a turn and while no turn is running; while a turn runs, the menu says why it's disabled.
+The fork's header shows **Fork of …** with a link back, and **Details** shows where it was forked from. To see how the two approaches differ, use **Compare with** in either session's Diff panel ([above](#compare-with-another-session)). Fork is offered when the provider supports it (Claude and Codex do). It's available once the session has had a turn and while no turn is running; while a turn runs, the menu says why it's disabled. A fork needs its own worktree, so in a project whose folder isn't a git repository the menu lists Fork disabled with "The project folder isn't a git repository", and **Fork from here** isn't shown.
 
 ### Fork from an earlier turn
 
@@ -91,7 +104,43 @@ In the dialog, pick the provider, model and effort, and optionally say what the 
 - **Same work.** It keeps the permissions, plan mode, work key and linked issue. Its pull request is a new one that targets the same base branch.
 - **Original unchanged.** Nothing about the original session changes.
 
-The new session's header shows **Handed off from …** with a link back, and **Details** shows where it came from. Hand off works on every provider and needs no fork support. It's available once the session has done some work, and while no turn is running and nothing waits on you: a session that failed or was stopped (after a usage limit, say) can be handed off. CodeDen won't hand off to a provider that can't keep the session's permissions: read-only needs a provider that enforces it, and a session that's still planning needs one with plan mode.
+The new session's header shows **Handed off from …** with a link back, and **Details** shows where it came from. **Compare with** in the Diff panel shows how its code differs from the original's. Hand off works on every provider and needs no fork support. It's available once the session has done some work, and while no turn is running and nothing waits on you: a session that failed or was stopped (after a usage limit, say) can be handed off. CodeDen won't hand off to a provider that can't keep the session's permissions: read-only needs a provider that enforces it, and a session that's still planning needs one with plan mode. Like a fork, it needs a worktree, so it's disabled in a project whose folder isn't a git repository.
+
+## Review with another agent
+
+Want a second opinion before you merge? Have another agent review a session's changes, read-only and usually on another provider, the way the software factory reviews its own work. Open the session's **⋯** menu and choose **Review with another agent…**, use **Review this session with another agent…** in the command palette (**Ctrl/Cmd+K**), or click **Review with another agent** under the pull request in the **GitHub** panel.
+
+In the dialog, pick the reviewer's provider, model and effort (it starts on another provider that is signed in, when there is one), and optionally say what it should focus on ("The migration and its rollback"). Then choose **Start review on …**. CodeDen starts a new session in the same project:
+
+- **A copy of the code.** Its own worktree on a new branch from the session's branch, with the session's files at the end of its last turn copied in, uncommitted changes included, so the session can keep working while it's reviewed. The project's setup commands run first, so the reviewer can run the tests.
+- **Read-only.** The reviewer can read files and run checks (tests, lint, type-check), but can't edit, commit, push or open a pull request. Only providers that enforce read-only can review.
+- **A review brief.** Its first message, from CodeDen, names the session, its branch and base branch, the linked issue and pull request, the task and your requests along the way, what the agent says it did (as claims to check), the files it edited and your focus. It tells the reviewer how to read the whole change and what to report.
+- **A verdict.** The reviewer ends with **Approve** or **Request changes**, then its findings, most severe first, each with the file and line, a case where it fails and whether it blocks the merge, and what it checked.
+- **Original unchanged.** Nothing about the reviewed session changes. To act on the findings, send them to it as a message.
+
+The review's header shows **Review of …** with a link back, and **Details** shows where it came from. Reviews aren't listed under **Compare with** in the Diff panel, since they have no code of their own. Review is available once the session has done some work, and while no turn is running and nothing waits on you. It's disabled in a project whose folder isn't a git repository, since the reviewer needs a worktree. A review session can't itself be reviewed. Archive the review when you're done, and its worktree is removed.
+
+## Share a session
+
+Want to show how an agent solved something in an issue, a pull request or a write-up, or keep a record outside CodeDen? Open the session's **⋯** menu (in the thread header, or on its row in the sidebar) and choose **Copy as Markdown** to put the whole transcript on the clipboard, or **Download as Markdown** to save it as `<title>-<date>.md`. It works for every session, including the project manager, the orchestrator, archived sessions and one that's still working (you get what it has done so far).
+
+The Markdown holds:
+
+- **A summary at the top:** project, provider, model and effort, branch, the linked issue and pull request, when it started, its status, the result the agent recorded, and its cost and tokens, labelled as in the app (`≈` for an estimate from list prices, "API-equivalent" with a subscription login).
+- **Every turn in order,** with its time and cost: your messages (and messages from a project manager, the orchestrator, the software factory, an automation or CodeDen, each under who sent it), the agent's replies, plans, todo lists, questions and their answers, approvals and who decided them, notices and errors. Attachments are named, not included.
+- **One line per tool call:** the command it ran (with its exit code when it failed), the files it edited (with lines added and removed), read or searched, the pages it fetched, the MCP tools and browser actions it used. Paths are relative to the worktree.
+- **Subagents** with their task, result and cost, and their own thread folded into a collapsible block (GitHub shows it as a "details" toggle).
+
+It leaves out the agent's reasoning, tool output and diffs, so it stays readable. The pull request has the diffs.
+
+**Secrets are redacted** (the menu says so under both items). Anything in the messages, commands and approvals that looks like a secret reads `[redacted]`, and the summary says how many values were hidden ("3 values redacted"). That covers:
+
+- **Known token formats:** GitHub (`ghp_`, `gho_`, `github_pat_` and the rest), OpenAI and Anthropic (`sk-`, `sk-ant-`), Stripe, Slack (`xox…`), GitLab, npm, AWS access keys, Google API keys, Hugging Face, JSON Web Tokens, and CodeDen's own MCP and remote-access tokens.
+- **Bearer tokens and credentials:** `Authorization` headers, `Bearer …`, passwords in URLs (`https://user:password@host`) and private key blocks.
+- **Values of secret-named settings:** `GITHUB_TOKEN=…`, `DB_PASSWORD=…`, `PGPASSWORD=…`, `MYSQL_PWD=…`, `"api_key": "…"`, `--token …`, `--db-password=…`. References such as `$GITHUB_TOKEN` or `${{ secrets.X }}` stay as they are.
+- **Your install token,** wherever it appears.
+
+Ordinary words, file paths and hashes such as commit SHAs are left alone. Redaction goes by pattern, so it can't catch everything (a password typed with no name next to it, say). Skim the file before posting it somewhere public all the same: the agent's messages and commands are otherwise included as written.
 
 ## Files
 
@@ -107,7 +156,7 @@ The shell is PowerShell on Windows and your `$SHELL` elsewhere. Set `CODEDEN_SHE
 
 ## Archiving and worktree cleanup
 
-**Archive** stops the session, hides it from the sidebar and removes its worktree. It's in the session's menu in the sidebar (right-click the row, use the **⋯** button that shows on hover, or press **Shift+F10** or the menu key) and in the **⋯** menu of the thread header. The same menu opens, renames, copies a link to, and stops the session. The toast offers **Undo**. If the worktree has uncommitted changes it is kept, and the toast also offers **Remove anyway** (it then says the changes were discarded). If something still has a file in the worktree open (a terminal, a dev server, an editor), nothing is deleted and the toast offers **Try again**; CodeDen also retries on its own every hour. Archiving a project cleans up the worktrees of its sessions that aren't working.
+**Archive** stops the session, hides it from the sidebar and removes its worktree. It's in the session's menu in the sidebar (right-click the row, use the **⋯** button that shows on hover, or press **Shift+F10** or the menu key) and in the **⋯** menu of the thread header. The same menu opens, renames, copies a link to, copies or downloads as Markdown ([Share a session](#share-a-session)), and stops the session. The toast offers **Undo**. If the worktree has uncommitted changes it is kept, and the toast also offers **Remove anyway** (it then says the changes were discarded). If something still has a file in the worktree open (a terminal, a dev server, an editor), nothing is deleted and the toast offers **Try again**; CodeDen also retries on its own every hour. Archiving a project cleans up the worktrees of its sessions that aren't working.
 
 Archived sessions live on the project home: an expanded project in the sidebar ends with an **N archived** row that opens the project's sessions on the **Archived** filter, where each one has **Unarchive**. The command palette (**Ctrl K**) still finds archived sessions and labels them **Archived**.
 
@@ -129,6 +178,8 @@ The runner launches one Chromium (your installed **Edge** or **Chrome**; Edge fi
 | `browser_snapshot` | An accessibility snapshot with element refs |
 | `browser_click`, `browser_type`, `browser_press` | Act on a ref, or press a key or chord. Without a ref, `browser_type` types into whatever has focus |
 | `browser_mouse` | Click, hover, drag or scroll at a point, for canvases, maps, drag handles, sliders and hover menus that have no useful ref. Points are the page's CSS pixels from the top-left corner of the visible area: the pixels of a viewport `browser_screenshot`, not of a `fullPage` or element (`ref`) one. Points outside the visible area are refused |
+| `browser_select` | Choose options of a `<select>` menu by its label or value (several on a multiple select), with the page's usual change events. A native menu opens in a popup no click or screenshot can reach |
+| `browser_upload` | Upload files: set them on a file input, or click an upload button or drop zone and answer the file chooser it opens. Files must be in the session's working folder, the temp folder or its own artifacts (on a sandboxed runner, its working folder); secrets files (`.env`, keys, credentials) are refused |
 | `browser_dialog` | Answer the page's alert, confirm or prompt (OK or Cancel, and the prompt's text) |
 | `browser_screenshot` | Viewport, full page or one element; `share: true` posts it to the chat |
 | `browser_logs` | Console and network entries |

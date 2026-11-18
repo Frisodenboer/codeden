@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   type ConflictRecord,
+  type InboxItem,
   messageFrom,
   type Notice,
   type Overview,
@@ -36,7 +37,13 @@ import {
 import { deriveGithubNotices, GITHUB_NOTICE_EVENTS } from "./github-notices";
 import { type HeldMessage, LoopGuard, type MessageOrigin, turnOriginsIn } from "./loop-guard";
 import { ProjectNotes } from "./notes";
-import { deriveNotices, formServerOf, type NoticeDraft, NoticeStore } from "./notices";
+import {
+  deriveNotices,
+  formServerOf,
+  isRepeatFailure,
+  type NoticeDraft,
+  NoticeStore,
+} from "./notices";
 import {
   type AutomationPort,
   type GithubPort,
@@ -72,6 +79,8 @@ export interface OrchestrationDeps {
   automation?: AutomationPort;
   /** The user's IANA timezone (the usage settings', else the machine's). Default: the machine's. */
   timezone?: () => string;
+  /** The factory loop of a project, for the status digest (null outside the factory modes). */
+  factoryLoop?: (projectId: string) => ProjectStatus["factory"];
   options?: OrchestrationOptions;
   log?: (message: string) => void;
 }
@@ -209,6 +218,7 @@ export class OrchestrationService {
       scheduled: this.automation.listScheduledRuns(projectId, 5),
       inbox: this.deps.inbox.list({ projectId }),
       outcomes: this.notices.recent(projectId, ["session.finished", "session.failed"], dayAgo()),
+      factory: this.deps.factoryLoop?.(projectId) ?? null,
     });
   }
 
@@ -401,6 +411,8 @@ export class OrchestrationService {
         e.type === "agent.turn.failed" ||
         e.type === "agent.turn.started" ||
         e.type === "inbox.created" ||
+        // A session's repeat failure updates its open item (InboxService appends it alone).
+        (e.type === "inbox.updated" && isRepeatFailure((e.payload as { item: InboxItem }).item)) ||
         e.type === "session.updated" ||
         e.type === "automation_run.updated" ||
         GITHUB_NOTICE_EVENTS.has(e.type),
@@ -416,6 +428,7 @@ export class OrchestrationService {
             session,
             finalMessage: (sessionId, turnId) =>
               finalAssistantMessage(this.deps.db, sessionId, turnId),
+            turnKind: (sessionId, turnId) => this.deps.repo.turn(sessionId, turnId)?.kind,
             mcpServer: (sessionId, itemId) => formServerOf(this.deps.repo, sessionId, itemId),
           }),
           ...deriveGithubNotices(events, session, this.deps.trustedAuthors),

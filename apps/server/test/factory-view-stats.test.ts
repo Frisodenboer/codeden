@@ -2,6 +2,7 @@ import type { FactoryItem } from "@codeden/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { localDay } from "../src/services/factory/policy";
 import { factoryStats, median, viewRecentItems } from "../src/services/factory/stats";
+import { VIEW_ITEMS } from "../src/services/factory/store";
 import { createFactoryEnv, type FactoryEnv } from "./support/factory-env";
 
 const NOW = new Date(2026, 10, 13, 15, 0, 0);
@@ -25,6 +26,7 @@ const base: FactoryItem = {
   author: null,
   admittedBy: null,
   investigation: null,
+  specApproval: null,
   issue: null,
   pr: null,
   builderSessionId: null,
@@ -33,6 +35,9 @@ const base: FactoryItem = {
   reviewerProvider: null,
   reviewerNote: null,
   review: null,
+  lessonsNote: null,
+  followUps: [],
+  spotCheck: null,
   checks: [],
   attempts: 0,
   reason: null,
@@ -40,12 +45,15 @@ const base: FactoryItem = {
   rebuiltFrom: null,
   note: null,
   mergeSha: null,
+  mergePath: null,
   revertOf: null,
   triageRequestedAt: null,
   nudges: {},
   largeChange: null,
   sessionsArchivedAt: null,
   earlierSessionIds: [],
+  sessionIds: [],
+  itemBudgetSince: null,
   stepSince: null,
   createdAt: at(100),
   updatedAt: at(1),
@@ -105,15 +113,54 @@ describe("the Factory view's stats (§10.1)", () => {
       revertedToday: 0,
       medianMergeMs7d: null,
       merged7d: 0,
+      fastMerges7d: 0,
+      retestedMerges7d: 0,
+      fastReverts7d: 0,
+    });
+  });
+
+  it("counts how the merge queue merged over 7 days, and fast merges reverted (#301)", () => {
+    const stats = factoryStats(
+      [
+        item("f1", { mergePath: "fast", mergedAt: at(2) }),
+        item("f2", { mergePath: "fast", stage: "watching", mergedAt: at(1) }),
+        // A fast merge reverted: a merge on its own CI, and a revert of one.
+        item("f3", { mergePath: "fast", stage: "reverted", mergedAt: at(5), finishedAt: at(4) }),
+        item("t1", { mergePath: "retested", mergedAt: at(30) }),
+        item("t2", {
+          mergePath: "retested",
+          stage: "reverted",
+          mergedAt: at(6),
+          finishedAt: at(5),
+        }),
+        item("c1", { mergePath: "current", mergedAt: at(3) }),
+        // Merged by a person on GitHub: no path.
+        item("p1", { mergedAt: at(3) }),
+        // Outside the window.
+        item("f4", { mergePath: "fast", mergedAt: at(8 * 24) }),
+        item("f5", {
+          mergePath: "fast",
+          stage: "reverted",
+          mergedAt: at(9 * 24),
+          finishedAt: at(8 * 24),
+        }),
+      ],
+      NOW,
+    );
+    expect(stats).toMatchObject({
+      merged7d: 7,
+      fastMerges7d: 3,
+      retestedMerges7d: 2,
+      fastReverts7d: 1,
     });
   });
 });
 
 describe("time in step (§10.1)", () => {
   let env: FactoryEnv;
-  afterEach(() => {
-    env?.close();
+  afterEach(async () => {
     vi.useRealTimers();
+    await env?.close();
   });
 
   it("starts at creation and restarts only when the pipeline step changes", () => {
@@ -171,9 +218,9 @@ describe("time in step (§10.1)", () => {
 
 describe("finished work the Factory view keeps (§10.1)", () => {
   let env: FactoryEnv;
-  afterEach(() => {
-    env?.close();
+  afterEach(async () => {
     vi.useRealTimers();
+    await env?.close();
   });
 
   it("keeps escalations, recent or open failures and today's merges", () => {
@@ -249,7 +296,7 @@ describe("finished work the Factory view keeps (§10.1)", () => {
       rebuiltFrom: { number: 5, url: "https://github.com/acme/app/pull/5", state: "open" },
       finishedAt: daysAgo(2),
     });
-    // More newer finished history than the item list reads (500), all of it old news.
+    // More newer finished history than the view lists (`VIEW_ITEMS`), all of it old news.
     for (let n = 0; n < 501; n++) {
       tick();
       store.createItem({
@@ -268,7 +315,7 @@ describe("finished work the Factory view keeps (§10.1)", () => {
       stage: "merged",
       mergedAt: new Date(clock).toISOString(),
     });
-    expect(store.items(env.project.id)).toHaveLength(500);
+    expect(store.items(env.project.id).length).toBeGreaterThan(VIEW_ITEMS);
 
     const status = await env.factory.status(env.project.id);
     const ids = (list: { id: string }[]) => list.map((w) => w.id);

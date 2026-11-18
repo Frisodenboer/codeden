@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Usage } from "./agent-events";
+import { CheckRounds } from "./checks";
 import {
   AutonomyLevel,
   ErrorInfo,
@@ -10,9 +11,10 @@ import {
   Role,
   Timestamp,
 } from "./common";
-import { InboxItemKind, InboxItemStatus } from "./entities/inbox";
+import { InboxItem, InboxItemKind, InboxItemStatus } from "./entities/inbox";
 import { GitHubRepo, Project } from "./entities/project";
 import { ItemRecord, Session, SessionStatus, Thread, Turn } from "./entities/session";
+import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem } from "./items";
 import { BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
@@ -89,6 +91,13 @@ export type CreateProjectResponse = z.infer<typeof CreateProjectResponse>;
 export const UpdateProjectRequest = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   defaultProvider: ProviderId.nullable().optional(),
+  /**
+   * The project's default model on `defaultProvider` (`Project.defaultModel`); needs a default
+   * provider. Changing `defaultProvider` without one clears the model and effort.
+   */
+  defaultModel: z.string().trim().min(1).max(200).nullable().optional(),
+  /** The effort that goes with the default model (`Project.defaultEffort`). */
+  defaultEffort: ReasoningEffort.nullable().optional(),
   autonomy: AutonomyLevel.nullable().optional(),
   timezone: z.string().nullable().optional(),
   defaultBranch: z.string().nullable().optional(),
@@ -96,6 +105,11 @@ export const UpdateProjectRequest = z.object({
   pinned: z.boolean().optional(),
   /** Run this project's agent sessions with `CI=true`, or not (`Project.agentCiEnv`, §4.2). */
   agentCiEnv: z.boolean().optional(),
+  /**
+   * Where new agent sessions run (`Project.execution`). `docker` is refused for a project that
+   * isn't on GitHub and while Docker isn't available, with the reason.
+   */
+  execution: z.object({ backend: ProjectExecutionBackend }).optional(),
 });
 export type UpdateProjectRequest = z.infer<typeof UpdateProjectRequest>;
 
@@ -115,11 +129,18 @@ export type ReorderProjectsResponse = z.infer<typeof ReorderProjectsResponse>;
 // ---------------------------------------------------------------- sessions
 
 /**
+ * Where a session runs (§9): a fresh worktree, the repo root (the project folder, in place), or
+ * an existing directory (`WorkspaceRequest.path`).
+ */
+export const WorkspaceMode = z.enum(["worktree", "repo_root", "existing"]);
+export type WorkspaceMode = z.infer<typeof WorkspaceMode>;
+
+/**
  * Where a session runs (§9): a fresh worktree (default for agents), the repo root, or an
  * existing directory (`path`).
  */
 export const WorkspaceRequest = z.object({
-  mode: z.enum(["worktree", "repo_root", "existing"]).default("worktree"),
+  mode: WorkspaceMode.default("worktree"),
   path: z.string().min(1).optional(),
   branch: z.string().min(1).optional(),
   baseRef: z.string().min(1).optional(),
@@ -131,6 +152,15 @@ export const WorkspaceRequest = z.object({
   fetch: z.boolean().optional(),
 });
 export type WorkspaceRequest = z.infer<typeof WorkspaceRequest>;
+
+/**
+ * `StartSessionRequest.workspace`: a `WorkspaceRequest` whose `mode` may be left out. The server
+ * then picks it from the project (§9): a new worktree when the project folder is a git
+ * repository, the project folder itself (`repo_root`) when it isn't (`Project.isGitRepo`). A
+ * `worktree` asked for in a folder that isn't a git repository is refused (`not_a_repo`).
+ */
+export const StartWorkspaceRequest = WorkspaceRequest.extend({ mode: WorkspaceMode.optional() });
+export type StartWorkspaceRequest = z.infer<typeof StartWorkspaceRequest>;
 
 /** `POST /api/sessions`: start agent work, with the §8.4 conflict check built in. */
 export const StartSessionRequest = z.object({
@@ -147,7 +177,15 @@ export const StartSessionRequest = z.object({
    * plan is approved. Agent sessions on a provider with `capabilities.planMode` only.
    */
   planMode: z.boolean().optional(),
-  workspace: WorkspaceRequest.prefault({}),
+  /**
+   * Keep going until checks pass (§9 Project checks): after each turn CodeDen runs the project's
+   * checks and sends failures back to the agent. Agent sessions in a project with checks only;
+   * ignored otherwise. The checks themselves come from the project, never from the request.
+   */
+  untilChecksPass: z.boolean().optional(),
+  /** Automatic rounds for `untilChecksPass`; default `DEFAULT_CHECK_ROUNDS`. */
+  checkRounds: CheckRounds.optional(),
+  workspace: StartWorkspaceRequest.prefault({}),
   /** One line describing the work; defaults to the first line of the input. */
   purpose: z.string().trim().min(1).max(300).optional(),
   /** Stable identifier of the work; derived from the issue or purpose when omitted. */
@@ -210,6 +248,18 @@ export type ForkSessionRequest = z.infer<typeof ForkSessionRequest>;
 export const ForkSessionResponse = z.object({ sessionId: Id });
 export type ForkSessionResponse = z.infer<typeof ForkSessionResponse>;
 
+/**
+ * `GET /api/sessions/:id/export`: the session's transcript as Markdown, to copy or download and
+ * share outside CodeDen (§13). Messages, plans, one line per tool call and subagent threads,
+ * with the ledger's cost; reasoning, tool output and diffs are left out.
+ */
+export const SessionTranscriptExport = z.object({
+  /** `<slug of the title>-<YYYY-MM-DD>.md`. */
+  fileName: z.string().min(1),
+  markdown: z.string(),
+});
+export type SessionTranscriptExport = z.infer<typeof SessionTranscriptExport>;
+
 /** Longest note a handoff passes on ("What should it do next?"). */
 export const HANDOFF_NOTE_MAX = 4_000;
 
@@ -241,9 +291,40 @@ export type HandoffSessionRequest = z.infer<typeof HandoffSessionRequest>;
 export const HandoffSessionResponse = z.object({ sessionId: Id });
 export type HandoffSessionResponse = z.infer<typeof HandoffSessionResponse>;
 
+/** Longest focus a review request passes on ("What should it focus on?"). */
+export const REVIEW_FOCUS_MAX = 4_000;
+
+/**
+ * `POST /api/sessions/:id/review`: an independent, read-only review of an agent session's
+ * changes by a new session, usually on another provider (§9). The reviewer gets the source's
+ * code as a handoff does (a new branch from the source's branch, its latest checkpoint
+ * restored as uncommitted changes), runs with read-only permissions, and opens with a review
+ * brief from CodeDen. The source is only read.
+ */
+export const ReviewSessionRequest = z.object({
+  /** The provider that reviews; it must enforce read-only (`capabilities.readOnly`). */
+  provider: ProviderId,
+  /**
+   * The model; omitted or null: the source's model when the provider is the same, else the
+   * provider's default.
+   */
+  model: z.string().trim().min(1).nullable().optional(),
+  /** The reasoning effort, chosen the same way as `model`. */
+  effort: ReasoningEffort.nullable().optional(),
+  /** Defaults to "Review: " followed by the source's title. */
+  title: z.string().trim().min(1).max(200).optional(),
+  /** What the reviewer should look at most closely, added to the brief. */
+  focus: z.string().trim().min(1).max(REVIEW_FOCUS_MAX).optional(),
+});
+export type ReviewSessionRequest = z.infer<typeof ReviewSessionRequest>;
+
+/** `POST /api/sessions/:id/review` response: the review session (it starts in the background). */
+export const ReviewSessionResponse = z.object({ sessionId: Id });
+export type ReviewSessionResponse = z.infer<typeof ReviewSessionResponse>;
+
 /** Recorded with a session about how it was started (forced starts keep their reason). */
 export const SessionStartMeta = z.object({
-  workspaceMode: WorkspaceRequest.shape.mode,
+  workspaceMode: WorkspaceMode.default("worktree"),
   /** Set when the runner could not prepare the requested workspace and CodeDen fell back. */
   workspaceFallback: z.string().nullable(),
   forced: z.object({ reason: z.string(), conflictsWith: z.array(Id) }).nullable(),
@@ -252,6 +333,9 @@ export const SessionStartMeta = z.object({
   setup: z.array(SetupStep).optional(),
 });
 export type SessionStartMeta = z.infer<typeof SessionStartMeta>;
+
+/** Most session ids one `GET /api/sessions?ids=` asks for. */
+export const SESSION_LOOKUP_MAX = 100;
 
 /** `GET /api/sessions` query. */
 export const ListSessionsQuery = z.object({
@@ -263,8 +347,39 @@ export const ListSessionsQuery = z.object({
     .optional(),
   workKey: z.string().optional(),
   role: Role.optional(),
+  /**
+   * Only these sessions, comma-separated (at most `SESSION_LOOKUP_MAX`), archived or not: the
+   * sessions a view needs that the snapshot no longer carries (§6), looked up in one request.
+   * Ids that don't exist are left out of the answer.
+   */
+  ids: z
+    .string()
+    .transform((s) => s.split(","))
+    .pipe(z.array(Id).min(1).max(SESSION_LOOKUP_MAX))
+    .optional(),
 });
 export type ListSessionsQuery = z.infer<typeof ListSessionsQuery>;
+
+/** Archived sessions per page when `limit` is omitted. */
+export const ARCHIVED_SESSIONS_DEFAULT_LIMIT = 50;
+
+/** `GET /api/projects/:id/sessions/archived` query: a page of a project's archived agent sessions. */
+export const ArchivedSessionsQuery = z.object({
+  /** Continue after the previous page: its `nextCursor`. Opaque to clients. */
+  cursor: z.string().min(1).max(200).optional(),
+  /** Most sessions to return. */
+  limit: z.coerce.number().int().min(1).max(100).default(ARCHIVED_SESSIONS_DEFAULT_LIMIT),
+});
+export type ArchivedSessionsQuery = z.infer<typeof ArchivedSessionsQuery>;
+export type ArchivedSessionsQueryInit = z.input<typeof ArchivedSessionsQuery>;
+
+/** `GET /api/projects/:id/sessions/archived` response: the most recently archived first. */
+export const ArchivedSessionsPage = z.object({
+  sessions: z.array(Session),
+  /** Pass as `cursor` for the next page; null when this was the last one. */
+  nextCursor: z.string().nullable(),
+});
+export type ArchivedSessionsPage = z.infer<typeof ArchivedSessionsPage>;
 
 /** `GET /api/sessions/:id`. */
 export const SessionDetail = z.object({
@@ -293,6 +408,17 @@ export const SendMessageResponse = z.object({
 });
 export type SendMessageResponse = z.infer<typeof SendMessageResponse>;
 
+/**
+ * `POST /api/sessions/:id/compact` ("Compact now"): the provider compacts the conversation as a
+ * turn of its own (`ProviderCapabilities.compact`). Its progress arrives as ordinary turn and
+ * notice events; messages sent meanwhile queue behind it. 409 `turn_running` while a turn runs or
+ * messages wait, `checks_running` while the project's checks run after a turn (§9),
+ * `unsupported` when the provider can't compact on demand, `not_started` and `archived` for
+ * sessions with no conversation to compact.
+ */
+export const CompactSessionResponse = z.object({ status: z.literal("compacting") });
+export type CompactSessionResponse = z.infer<typeof CompactSessionResponse>;
+
 /** `POST /api/sessions/:id/steer`. */
 export const SteerRequest = z.object({ input: UserInput });
 export type SteerRequest = z.infer<typeof SteerRequest>;
@@ -310,6 +436,34 @@ export const ThreadItemsQuery = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(100),
 });
 export type ThreadItemsQuery = z.infer<typeof ThreadItemsQuery>;
+
+/**
+ * `GET /api/sessions/:id/snapshot` query. Without `turns` the snapshot holds the whole session.
+ * With it, the snapshot holds only the latest `turns` turns of the root thread, their items, and
+ * the subagent threads those items started (with all of their turns and items), so opening a
+ * long-lived session costs a page, not its history. `SessionSnapshot.earlierTurns` counts the
+ * root turns left out before them.
+ */
+export const SessionSnapshotQuery = z
+  .object({
+    /** Only the latest this many turns of the root thread. */
+    turns: z.coerce.number().int().min(1).max(500).optional(),
+    /** With `turns`: the page before this root turn (the turns that started before it). */
+    before: Id.optional(),
+    /**
+     * With `turns`: reach back far enough to include the root turn that holds this item (in the
+     * root thread, or in a subagent thread under it), so a search hit or link opens at it. An
+     * item the session doesn't have is ignored.
+     */
+    item: Id.optional(),
+  })
+  .refine((q) => q.turns !== undefined || (q.before === undefined && q.item === undefined), {
+    message: "before and item need turns",
+  })
+  .refine((q) => q.before === undefined || q.item === undefined, {
+    message: "before and item can't be combined",
+  });
+export type SessionSnapshotQuery = z.infer<typeof SessionSnapshotQuery>;
 
 /** A page of transcript items. Large tool outputs are previews (`output.truncated`). */
 export const ThreadItemsPage = z.object({
@@ -357,6 +511,73 @@ export const ResolveInboxRequest = z.object({
   note: z.string().max(2000).optional(),
 });
 export type ResolveInboxRequest = z.infer<typeof ResolveInboxRequest>;
+
+/**
+ * `POST /api/inbox/:id/retry`: run a `run_failed` item's session again on its provider. Refused
+ * (409 `provider_unavailable`, with what fixes it) while that provider can't run: not
+ * installed, too old, signed out, at its usage limit. A retry that fails again updates the same
+ * item (attempts, latest error) and answers with the error; one that starts resolves it.
+ */
+export const RetryInboxResponse = z.object({ item: InboxItem });
+export type RetryInboxResponse = z.infer<typeof RetryInboxResponse>;
+
+/** Most items one bulk dismiss or restore covers (ids sent, or open items a filter matches). */
+export const INBOX_BULK_MAX = 1000;
+
+/**
+ * Which open items a bulk dismiss covers when it isn't given ids: the list's own filters
+ * (`ListInboxQuery`, open items only), narrowed to some kinds (an inbox tab's groups).
+ */
+export const InboxDismissFilter = z.object({
+  projectId: Id.optional(),
+  sessionId: Id.optional(),
+  kinds: z.array(InboxItemKind).min(1).optional(),
+});
+export type InboxDismissFilter = z.infer<typeof InboxDismissFilter>;
+
+/**
+ * `POST /api/inbox/dismiss`: dismiss several items in one request (the inbox's "Dismiss N" for
+ * the current view, and a group's "Dismiss all"). Give either `ids` (at most
+ * {@link INBOX_BULK_MAX}) or a `filter`, not both. Items that wait on the user
+ * (`inboxWaitsOnYou`) are never dismissed this way, and ids that aren't open are ignored. Each
+ * dismissed item's resolution is `{ bulk: true, note? }`, which `POST /api/inbox/restore` undoes.
+ */
+export const DismissInboxRequest = z
+  .object({
+    ids: z.array(Id).min(1).max(INBOX_BULK_MAX).optional(),
+    filter: InboxDismissFilter.optional(),
+    note: z.string().max(2000).optional(),
+  })
+  .refine((r) => (r.ids === undefined) !== (r.filter === undefined), {
+    message: "Give either ids or a filter",
+  });
+export type DismissInboxRequest = z.infer<typeof DismissInboxRequest>;
+
+/**
+ * What a bulk dismiss did: how many items it dismissed and which (for Undo), and how many open
+ * items in its scope it left because they wait on the user.
+ */
+export const DismissInboxResponse = z.object({
+  dismissed: z.int().nonnegative(),
+  ids: z.array(Id).default([]),
+  kept: z.int().nonnegative().default(0),
+});
+export type DismissInboxResponse = z.infer<typeof DismissInboxResponse>;
+
+/**
+ * `POST /api/inbox/restore`: undo a bulk dismiss. Reopens the given items that a bulk dismiss
+ * closed and that are still dismissed; anything since re-raised, settled or dismissed by hand
+ * is left as it is.
+ */
+export const RestoreInboxRequest = z.object({ ids: z.array(Id).min(1).max(INBOX_BULK_MAX) });
+export type RestoreInboxRequest = z.infer<typeof RestoreInboxRequest>;
+
+/** How many items a restore reopened, and which. */
+export const RestoreInboxResponse = z.object({
+  restored: z.int().nonnegative(),
+  ids: z.array(Id),
+});
+export type RestoreInboxResponse = z.infer<typeof RestoreInboxResponse>;
 
 /** `GET /api/inbox/counts`: the sidebar badge numbers. */
 export const InboxCounts = z.object({

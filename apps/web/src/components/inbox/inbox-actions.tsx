@@ -1,13 +1,15 @@
 import { githubPrId, type InboxItem } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { ExternalLink, GitMerge, GitPullRequest, RotateCcw } from "lucide-react";
+import { ExternalLink, Eye, GitMerge, GitPullRequest, Play, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
+import { SPOT_CHECKS_ANCHOR } from "@/components/factory/spot-checks";
 import { ChecksBadge, ReviewDecisionBadge } from "@/components/github/github-bits";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { platform } from "@/lib/platform";
 import { useLayoutStore } from "@/stores/layout";
+import { RunFailedActions } from "./run-failed-actions";
 
 const prIdOf = (item: InboxItem) =>
   item.projectId && item.pr ? githubPrId(item.projectId, item.pr.number) : null;
@@ -48,6 +50,12 @@ export function InboxActions({ item }: { item: InboxItem }) {
     onError: fail,
     onSuccess: () => toast.success("Dismissed"),
   });
+  // Changed setup commands (#390): resolving allows them in new worktrees from then on.
+  const allowSetup = useMutation({
+    mutationFn: () => client.resolveInbox(item.id, { status: "resolved" }),
+    onError: fail,
+    onSuccess: () => toast.success("New worktrees run these setup commands from now on"),
+  });
   const merge = useMutation({
     mutationFn: async () => {
       const prId = prIdOf(item);
@@ -62,32 +70,35 @@ export function InboxActions({ item }: { item: InboxItem }) {
       void queryClient.invalidateQueries({ queryKey: ["github"] });
     },
   });
-  const retry = useMutation({
-    mutationFn: async () => {
-      if (item.sessionId)
-        await client.sendMessage(item.sessionId, { text: "Retry the failed step." }, "send");
-      await client.resolveInbox(item.id, { status: "resolved", note: "retry" });
-    },
-    onError: fail,
-    onSuccess: () => toast.success("Retrying"),
-  });
   // Archiving again retries the worktree removal; the server resolves the item when it works.
+  // A container kept for work it hasn't pushed (#337) can be deleted anyway from here.
   const removeAgain = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (force: boolean) => {
       if (!item.sessionId) throw new Error("This item has no session");
-      return client.archiveSession(item.sessionId);
+      return client.archiveSession(item.sessionId, { force });
     },
     onError: fail,
     onSuccess: (res) => {
-      if (res.worktree.status === "removed") toast.success("Worktree removed");
-      else {
-        toast.error("Couldn't remove the worktree", {
-          description: res.worktree.message ?? undefined,
+      const { status, message, unpushed } = res.worktree;
+      if (status === "removed") {
+        toast.success(unpushed ? "Container deleted" : "Worktree removed", {
+          description: message ?? undefined,
         });
+      } else if (status === "kept_changes" && unpushed) {
+        toast.warning("The container was kept: it holds work that isn't pushed", {
+          description: [message, "Delete anyway deletes this work for good."]
+            .filter(Boolean)
+            .join(". "),
+          action: { label: "Delete anyway", onClick: () => removeAgain.mutate(true) },
+          duration: 20_000,
+        });
+      } else {
+        toast.error("Couldn't remove the worktree", { description: message ?? undefined });
       }
     },
   });
-  const busy = dismiss.isPending || merge.isPending || retry.isPending || removeAgain.isPending;
+  const busy =
+    dismiss.isPending || merge.isPending || removeAgain.isPending || allowSetup.isPending;
   const dismissButton = (
     <Button
       size="sm"
@@ -129,21 +140,47 @@ export function InboxActions({ item }: { item: InboxItem }) {
       );
     }
     case "run_failed":
+      return <RunFailedActions item={item} busy={busy} dismissButton={dismissButton} />;
+    case "cleanup_failed":
       return (
         <>
-          <Button size="sm" onClick={() => retry.mutate()} disabled={busy}>
-            <RotateCcw /> Retry
+          <Button size="sm" onClick={() => removeAgain.mutate(false)} disabled={busy}>
+            <RotateCcw /> {removeAgain.isPending ? "Removing…" : "Try again"}
           </Button>
           {dismissButton}
         </>
       );
-    case "cleanup_failed":
+    case "spot_check":
+      // The factory's merges set aside for a person's look: the factory panel lists them, and
+      // the page opens scrolled to that list.
       return (
         <>
-          <Button size="sm" onClick={() => removeAgain.mutate()} disabled={busy}>
-            <RotateCcw /> {removeAgain.isPending ? "Removing…" : "Try again"}
-          </Button>
+          {item.projectId && (
+            <Button
+              size="sm"
+              onClick={() =>
+                void navigate({
+                  to: "/projects/$projectId",
+                  params: { projectId: item.projectId as string },
+                  hash: SPOT_CHECKS_ANCHOR,
+                })
+              }
+            >
+              <Eye /> Open spot-checks
+            </Button>
+          )}
           {dismissButton}
+        </>
+      );
+    case "setup_change":
+      return (
+        <>
+          <Button size="sm" onClick={() => allowSetup.mutate()} disabled={busy}>
+            <Play /> {allowSetup.isPending ? "Allowing…" : "Run them"}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => dismiss.mutate()} disabled={busy}>
+            Don't run
+          </Button>
         </>
       );
     case "automation_result":

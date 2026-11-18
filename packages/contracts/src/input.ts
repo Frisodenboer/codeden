@@ -66,6 +66,13 @@ export const UserInput = z.object({
    * trusted. Absent on every other message.
    */
   relayedForUser: z.boolean().optional(),
+  /**
+   * Set by CodeDen on the message that sends failing checks back to the agent (§9 Project
+   * checks): the automatic round it starts, counted from 1, saved on the session as
+   * `SessionChecks.round` when it is sent. CodeDen's other messages keep the count; anyone
+   * else's starts it again. Absent on every other message.
+   */
+  checksRound: z.int().positive().optional(),
 });
 export type UserInput = z.infer<typeof UserInput>;
 /** Input shape accepted before defaults are applied (`attachments` optional). */

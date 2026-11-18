@@ -6,12 +6,15 @@ import {
   ArchiveRestore,
   ArrowRightLeft,
   Bot,
+  ClipboardCopy,
   Copy,
+  FileDown,
   FolderTree,
   GitBranch,
   GitFork,
   MoreHorizontal,
   PanelRight,
+  ScanSearch,
   Square,
   SquareTerminal,
   Workflow,
@@ -33,10 +36,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { SessionCostChip } from "@/components/usage/session-cost";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
-import { isHandoff } from "@/lib/fork-origin";
+import { forkOriginLabel, isHandoff, isReview } from "@/lib/fork-origin";
 import { statusLabel } from "@/lib/format";
 import { useProject, useSession } from "@/lib/queries";
-import { useSessionActions } from "@/lib/session-actions";
+import { MARKDOWN_HINT, useSessionActions } from "@/lib/session-actions";
+import { hasRightPanel } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { useLayoutStore } from "@/stores/layout";
@@ -68,24 +72,24 @@ function Chip({
   );
 }
 
-/** Where a forked or handed-off session came from, linking to the source session. */
+/** Where a forked, handed-off or reviewing session came from, linking to the source session. */
 function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?: string }) {
   const source = useSession(origin.sessionId);
   const title = source ? (source.title ?? source.purpose) : "another session";
-  const handoff = isHandoff(origin);
+  const label = forkOriginLabel(origin);
   return (
     <Link
       to="/sessions/$sessionId"
       params={{ sessionId: origin.sessionId }}
-      title={`${handoff ? "Handed off from" : "Forked from"} ${title}`}
+      title={`${label.from} ${title}`}
       className={cn(
         "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-md border border-border/80 px-2 text-2xs text-muted-foreground hover:border-primary/40 hover:text-foreground [&_svg]:size-3",
         className,
       )}
     >
-      {handoff ? <ArrowRightLeft /> : <GitFork />}
+      {isReview(origin) ? <ScanSearch /> : isHandoff(origin) ? <ArrowRightLeft /> : <GitFork />}
       <span className="truncate">
-        {handoff ? "Handed off from" : "Fork of"} {title}
+        {label.chip} {title}
       </span>
     </Link>
   );
@@ -214,7 +218,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
           </TooltipTrigger>
           <TooltipContent>Terminal · Ctrl J</TooltipContent>
         </Tooltip>
-        {session.worktreePath && (
+        {hasRightPanel(session) && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
@@ -241,7 +245,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
               <MoreHorizontal />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-52">
+          <DropdownMenuContent align="end" className="w-60">
             {session.branch && (
               <DropdownMenuItem
                 onSelect={() => void copyWithFeedback(session.branch ?? "", "Branch copied")}
@@ -249,6 +253,20 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 <Copy /> Copy branch name
               </DropdownMenuItem>
             )}
+            <DropdownMenuItem onSelect={actions.copyMarkdown}>
+              <ClipboardCopy />
+              <span className="flex min-w-0 flex-col">
+                Copy as Markdown
+                <span className="text-2xs text-muted-foreground">{MARKDOWN_HINT}</span>
+              </span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={actions.downloadMarkdown}>
+              <FileDown />
+              <span className="flex min-w-0 flex-col">
+                Download as Markdown
+                <span className="text-2xs text-muted-foreground">{MARKDOWN_HINT}</span>
+              </span>
+            </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => layout.openRightTab("details")}>
               <Bot /> Session details
             </DropdownMenuItem>
@@ -278,6 +296,21 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                   Hand off…
                   <span className="text-2xs text-muted-foreground">
                     {actions.handoffBlocked ?? "Continue in a new session, on any provider"}
+                  </span>
+                </span>
+              </DropdownMenuItem>
+            )}
+            {actions.canReview && (
+              <DropdownMenuItem
+                disabled={actions.reviewBlocked !== null}
+                title={actions.reviewBlocked ?? undefined}
+                onSelect={() => actions.review()}
+              >
+                <ScanSearch />
+                <span className="flex min-w-0 flex-col">
+                  Review with another agent…
+                  <span className="text-2xs text-muted-foreground">
+                    {actions.reviewBlocked ?? "A read-only second opinion on its changes"}
                   </span>
                 </span>
               </DropdownMenuItem>

@@ -6,12 +6,15 @@ import {
   type GithubIssue,
   githubPrId,
   type Mergeable,
+  type PrMergeState,
 } from "@codeden/contracts";
 import { errorMessage } from "../errors";
 import { EVIDENCE_HEADING } from "../github/evidence";
 import type { GithubService } from "../github/github-service";
 import { authorAssociation } from "../github/graphql";
+import * as commentOps from "./github-port-comments";
 import * as prOps from "./github-port-prs";
+import * as revertOps from "./github-port-revert";
 
 /** A pull request as the merge checks read it. */
 export interface FactoryPr {
@@ -28,15 +31,54 @@ export interface FactoryPr {
    * is `conflicting`, so no CI reports until the author resolves the conflicts.
    */
   mergeable: Mergeable;
+  /**
+   * GitHub's detailed merge state (`PrMergeState`): `behind` means branch protection requires
+   * the PR to be up to date before it merges. Absent: unknown.
+   */
+  mergeState?: PrMergeState;
   additions: number;
   deletions: number;
   files: string[];
-  /** Added + deleted lines per file, when GitHub reports them. */
-  fileLines?: Array<{ path: string; lines: number }>;
+  /**
+   * How many files GitHub counts as changed; more than `files.length` past its 3000-file list.
+   * Absent: `files` is the whole list.
+   */
+  changedFiles?: number;
+  /** The paths renamed files had before the PR (they count as changed for the merge queue). */
+  renamedFrom?: string[];
+  /**
+   * Added + deleted lines per file, when GitHub reports them; `previousPath` is a renamed or
+   * copied file's old path.
+   */
+  fileLines?: Array<{ path: string; previousPath?: string; lines: number }>;
+  /**
+   * Fingerprint of what the PR at `headSha` itself changes (`prDiffKey`, read pinned to that
+   * commit): the same on a head that only brought the default branch in, so the approval
+   * carries over (`approval.ts`). Null when it can't be told; absent when not read.
+   */
+  diffKey?: string | null;
+}
+
+/** What the default branch has that a PR's head doesn't (`FactoryGithub.mainSince`). */
+export interface MainSince {
+  /** Commits on the default branch since the PR's merge base (0: up to date). */
+  behind: number;
+  /** Files those commits changed (old paths of renames included). */
+  files: string[];
+  /** False when GitHub's list stops short (it lists at most 300 files), so `files` may miss some. */
+  complete: boolean;
 }
 
 /** Commit-level CI state, for watching main after a merge. */
 export type CommitChecks = ChecksState;
+
+/** A commit on the default branch and its CI. */
+export interface MainHead {
+  sha: string;
+  checks: CommitChecks;
+  /** Names of the checks that failed on it. */
+  failed: string[];
+}
 
 /** Evidence attached to a PR (or its issue) through `attach_evidence`. */
 export interface PrEvidence {
@@ -53,6 +95,9 @@ export interface IssueAuthor {
   association: GithubAuthorAssociation;
 }
 
+/** Who wrote a comment or a review on an issue or pull request, fresh from GitHub. */
+export type Commenter = IssueAuthor;
+
 /**
  * What the factory needs from GitHub (§9), as a port so tests can run the loop against a
  * scripted GitHub. `GithubFactoryPort` implements it over `GithubService`.
@@ -63,6 +108,11 @@ export interface FactoryGithub {
   viewerLogin(): Promise<string | null>;
   /** An issue's author and their association with the repository (one API call). */
   issueAuthor(projectId: string, number: number): Promise<IssueAuthor>;
+  /**
+   * Everyone who commented on an issue or pull request, one entry per comment: its conversation
+   * and, with `pr`, the pull request's reviews and review comments.
+   */
+  commenters(projectId: string, number: number, opts: { pr: boolean }): Promise<Commenter[]>;
   createIssue(
     projectId: string,
     req: { title: string; body: string; labels: string[] },
@@ -75,6 +125,11 @@ export interface FactoryGithub {
   issue(projectId: string, number: number): GithubIssue | null;
   /** A PR as last synced (projection, no API call); null when unknown. */
   prRef(projectId: string, number: number): GitHubPrRef | null;
+  /**
+   * A merged PR that closes the issue (it links it with "Fixes #n"), from the projection; null
+   * when none is known.
+   */
+  mergedPrClosing(projectId: string, issueNumber: number): GitHubPrRef | null;
   /** The PR a session opened (or whose head is its branch), if known. */
   prForSession(projectId: string, sessionId: string, branch: string | null): GitHubPrRef | null;
   prDetails(projectId: string, number: number): Promise<FactoryPr>;
@@ -86,10 +141,22 @@ export interface FactoryGithub {
     opts: { sha: string | null; title: string },
   ): Promise<{ merged: boolean; sha: string | null }>;
   commitChecks(projectId: string, sha: string): Promise<CommitChecks>;
+  /** Names of the checks that failed on a commit (CI on the default branch after a merge). */
+  failedChecks(projectId: string, sha: string): Promise<string[]>;
   /** Head of the default branch and its CI state. */
-  mainHead(projectId: string): Promise<{ sha: string; checks: CommitChecks; failed: string[] }>;
+  mainHead(projectId: string): Promise<MainHead>;
+  /**
+   * The default branch's head as it was at `at` (its newest commit then) and that commit's CI
+   * now; null when the branch had no commit by then.
+   */
+  mainHeadAt(projectId: string, at: string): Promise<MainHead | null>;
   /** Commits the default branch has that the PR's head (`headSha`) doesn't; 0 when up to date. */
   behindBy(projectId: string, number: number, headSha: string): Promise<number>;
+  /**
+   * The commits the default branch has that the PR's head doesn't, and the files they changed
+   * (one compare from the merge base), for the merge queue's fast path.
+   */
+  mainSince(projectId: string, number: number, headSha: string): Promise<MainSince>;
   /**
    * Bring a PR up to date with the default branch on GitHub (`update-branch`, no agent). Throws
    * when the head is no longer `expectedHeadSha` or the merge would conflict.
@@ -111,6 +178,12 @@ export interface FactoryGithub {
     merge: { sha: string; prNumber: number; title: string },
   ): Promise<GitHubPrRef | null>;
   /**
+   * Whether a revert PR's head is exactly the inverse of the squash merge it reverts, by tree
+   * comparison: its only parent is the merge and its tree is the merge's parent's. False for a
+   * revert that had conflicts to resolve or changes anything else (it gets the normal review).
+   */
+  revertMatches(projectId: string, revert: { headSha: string; mergeSha: string }): Promise<boolean>;
+  /**
    * Commit the vision file to the `codeden/vision` branch (from the default branch, or on top
    * of its open PR) and open or update that PR. Null when the file already matches.
    */
@@ -127,6 +200,8 @@ const LOGIN_TTL_MS = 10 * 60_000;
 /** `FactoryGithub` over the real `GithubService` (Octokit, the PR/issue projections). */
 export class GithubFactoryPort implements FactoryGithub {
   private login: { value: string | null; at: number } | null = null;
+  /** `diffKeyAt`'s fingerprints per head commit. */
+  private readonly diffKeys = new Map<string, string | null>();
 
   constructor(private readonly github: GithubService) {}
 
@@ -152,6 +227,10 @@ export class GithubFactoryPort implements FactoryGithub {
       login: data.user?.login ?? null,
       association: authorAssociation(data.author_association),
     };
+  }
+
+  commenters(projectId: string, number: number, opts: { pr: boolean }): Promise<Commenter[]> {
+    return commentOps.commenters(this.github, projectId, number, opts.pr);
   }
 
   isGithubProject(projectId: string): boolean {
@@ -189,6 +268,13 @@ export class GithubFactoryPort implements FactoryGithub {
     return pr ? { number: pr.number, url: pr.url, state: pr.state, title: pr.title } : null;
   }
 
+  mergedPrClosing(projectId: string, issueNumber: number): GitHubPrRef | null {
+    const pr = this.github.data
+      .prs(projectId, "closed", 200)
+      .find((p) => p.state === "merged" && p.linkedIssues.includes(issueNumber));
+    return pr ? { number: pr.number, url: pr.url, state: pr.state, title: pr.title } : null;
+  }
+
   prForSession(projectId: string, sessionId: string, branch: string | null): GitHubPrRef | null {
     const pr = this.github.data
       .prs(projectId, "all", 200)
@@ -198,7 +284,12 @@ export class GithubFactoryPort implements FactoryGithub {
 
   async prDetails(projectId: string, number: number): Promise<FactoryPr> {
     const pr = await this.github.getPrDetails(githubPrId(projectId, number));
+    // Read pinned to this read's head commit, so it is that head's (`diffKeyAt`).
+    const diffKey = pr.headSha
+      ? await prOps.diffKeyAt(this.github, projectId, pr.baseBranch, pr.headSha, this.diffKeys)
+      : null;
     return {
+      diffKey,
       ref: { number: pr.number, url: pr.url, state: pr.state, title: pr.title },
       title: pr.title,
       body: pr.body,
@@ -209,10 +300,17 @@ export class GithubFactoryPort implements FactoryGithub {
         .filter((c) => c.conclusion && !["success", "neutral", "skipped"].includes(c.conclusion))
         .map((c) => c.name),
       mergeable: pr.mergeable,
+      mergeState: pr.mergeState ?? "unknown",
       additions: pr.additions,
       deletions: pr.deletions,
       files: pr.files.map((f) => f.path),
-      fileLines: pr.files.map((f) => ({ path: f.path, lines: f.additions + f.deletions })),
+      changedFiles: pr.changedFiles,
+      renamedFrom: pr.files.flatMap((f) => (f.previousPath ? [f.previousPath] : [])),
+      fileLines: pr.files.map((f) => ({
+        path: f.path,
+        ...(f.previousPath ? { previousPath: f.previousPath } : {}),
+        lines: f.additions + f.deletions,
+      })),
     };
   }
 
@@ -258,6 +356,10 @@ export class GithubFactoryPort implements FactoryGithub {
     return (await this.checksFor(projectId, sha)).state;
   }
 
+  async failedChecks(projectId: string, sha: string): Promise<string[]> {
+    return (await this.checksFor(projectId, sha)).failed;
+  }
+
   async mainHead(projectId: string) {
     const repo = this.github.githubRepo(projectId);
     const branch = await this.github.client.run(
@@ -274,8 +376,19 @@ export class GithubFactoryPort implements FactoryGithub {
     return { sha: branch.commit.sha, checks: state, failed };
   }
 
+  async mainHeadAt(projectId: string, at: string): Promise<MainHead | null> {
+    const sha = await prOps.mainShaAt(this.github, projectId, at);
+    if (!sha) return null;
+    const { state, failed } = await this.checksFor(projectId, sha);
+    return { sha, checks: state, failed };
+  }
+
   behindBy(projectId: string, _number: number, headSha: string): Promise<number> {
     return prOps.behindBy(this.github, projectId, headSha);
+  }
+
+  mainSince(projectId: string, _number: number, headSha: string): Promise<MainSince> {
+    return prOps.mainSince(this.github, projectId, headSha);
   }
 
   updateBranch(projectId: string, number: number, expectedHeadSha: string): Promise<void> {
@@ -362,49 +475,12 @@ export class GithubFactoryPort implements FactoryGithub {
     return result;
   }
 
-  async revertMerge(projectId: string, merge: { sha: string; prNumber: number; title: string }) {
-    const repo = this.github.githubRepo(projectId);
-    const { owner, repo: name, defaultBranch } = repo;
-    return this.github.client.run(async (o) => {
-      const head = (await o.rest.git.getRef({ owner, repo: name, ref: `heads/${defaultBranch}` }))
-        .data.object.sha;
-      if (head !== merge.sha) return null;
-      const commit = (await o.rest.git.getCommit({ owner, repo: name, commit_sha: merge.sha }))
-        .data;
-      const parent = commit.parents[0]?.sha;
-      if (!parent || commit.parents.length !== 1) return null;
-      const parentTree = (await o.rest.git.getCommit({ owner, repo: name, commit_sha: parent }))
-        .data.tree.sha;
-      const revert = await o.rest.git.createCommit({
-        owner,
-        repo: name,
-        message: `Revert "${merge.title}" (#${merge.prNumber})\n\nAutomatic revert by the CodeBench factory: CI on ${defaultBranch} failed after the merge.`,
-        tree: parentTree,
-        parents: [merge.sha],
-      });
-      const branch = `codeden/revert-${merge.prNumber}-${merge.sha.slice(0, 7)}`;
-      await o.rest.git.createRef({
-        owner,
-        repo: name,
-        ref: `refs/heads/${branch}`,
-        sha: revert.data.sha,
-      });
-      const pr = await o.rest.pulls.create({
-        owner,
-        repo: name,
-        head: branch,
-        base: defaultBranch,
-        title: `Revert "${merge.title}"`,
-        body: `Reverts #${merge.prNumber} (${merge.sha}).\n\nCI on \`${defaultBranch}\` failed after the merge, so the CodeBench factory opened this revert and paused its loop. It goes through the same merge checks.`,
-      });
-      this.github.sync.soon(projectId);
-      return {
-        number: pr.data.number,
-        url: pr.data.html_url,
-        state: "open" as const,
-        title: pr.data.title,
-      };
-    });
+  revertMerge(projectId: string, merge: { sha: string; prNumber: number; title: string }) {
+    return revertOps.revertMerge(this.github, projectId, merge);
+  }
+
+  revertMatches(projectId: string, revert: { headSha: string; mergeSha: string }) {
+    return revertOps.revertMatches(this.github, projectId, revert);
   }
 
   private async checksFor(

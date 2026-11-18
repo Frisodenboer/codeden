@@ -1,4 +1,5 @@
 import type {
+  BillingMode,
   FactoryItem,
   FactoryLimits,
   FactoryLoop,
@@ -16,6 +17,8 @@ import type { ProjectService } from "../projects/project-service";
 import type { SessionRepo } from "../sessions/repo";
 import type { RateLimitReading } from "./availability";
 import type { FactoryGithub } from "./github-port";
+import type { LedgerTurn } from "./item-cost";
+import type { MainCiReads } from "./main-ci";
 import type { PrFiles } from "./overlap";
 import type { FactorySessions } from "./sessions";
 import type { SlotBoard } from "./slots";
@@ -37,6 +40,10 @@ export interface FactoryContext {
     ): { usd: number; tokens: number };
     /** Latest rate-limit window of every provider: a `limited` one makes it unavailable. */
     rateLimitWindows?(): RateLimitReading[];
+    /** Priced ledger turns of these sessions, all time, for item costs (`item-cost.ts`). */
+    turnsOf?(sessionIds: ReadonlySet<string>): LedgerTurn[];
+    /** How each provider is paid for, for "API-equivalent" costs (§12.6). */
+    providerBilling?(): Promise<Record<string, BillingMode>>;
   };
   inbox: InboxService;
   /** Record an orchestration notice (wakes its target unless `wake` is false). */
@@ -54,6 +61,20 @@ export interface FactoryContext {
   slots: SlotBoard;
   /** Files changed by the factory's open PRs as last read, for overlap-aware scheduling. */
   prFiles: PrFiles;
+  /**
+   * Projects whose branch protection wants pull requests up to date before they merge, as the
+   * merge queue last saw (in memory): there every PR is re-tested, one at a time (`queue.ts`).
+   */
+  upToDateRequired: Set<string>;
+  /** CI on each project's default branch, read once per tick (`main-ci.ts`), in memory. */
+  mainCi: MainCiReads;
+  /**
+   * Give GitHub a moment to work out the next queued PR against a default branch that just
+   * moved (the merge before it), so merges follow each other within seconds (`queue.ts`).
+   */
+  settle: () => Promise<void>;
+  /** Turn a project's kill switch on or off (a `project.updated` event); no-op when it is already. */
+  setKillSwitch: (projectId: string, on: boolean) => void;
   now: () => Date;
   /**
    * How long CI may take to start on a commit (a PR's new head, a merge on the default branch)
@@ -61,6 +82,13 @@ export interface FactoryContext {
    */
   ciGraceMs: number;
   log?: (message: string) => void;
+}
+
+/** The branch factory PRs target. */
+export function baseBranchOf(project: Project): string {
+  return project.kind === "github"
+    ? project.github.defaultBranch
+    : (project.defaultBranch ?? "main");
 }
 
 /** The vision text and its parsed form ("" and empty when the file is missing). */
@@ -105,12 +133,17 @@ export function raiseInbox(
     sessionId?: string | null;
     issue?: GitHubIssueRef | null;
     pr?: GitHubPrRef | null;
+    /** When what it asks about changed (its `updatedAt`); now by default. */
+    at?: string;
   },
 ): void {
   const existing = ctx.inbox.find(item.id);
-  if (existing?.status === "open" && existing.title === item.title && existing.body === item.body)
-    return;
-  const now = ctx.now().toISOString();
+  const same =
+    existing?.title === item.title &&
+    existing.body === item.body &&
+    (!item.at || existing.updatedAt === item.at);
+  if (existing?.status === "open" && same) return;
+  const now = item.at ?? ctx.now().toISOString();
   ctx.inbox.put({
     id: item.id,
     kind: item.kind,
@@ -149,7 +182,8 @@ export function factoryNotice(
       | "regression"
       | "merged"
       | "failed"
-      | "ready";
+      | "ready"
+      | "stopped";
     title: string;
     text: string;
     itemIds?: string[];

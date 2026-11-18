@@ -1,6 +1,6 @@
 import type { Project } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useLocation } from "@tanstack/react-router";
 import { AlertTriangle, Factory, FileText, Newspaper, Play, SlidersHorizontal } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -11,12 +11,18 @@ import { factoryKeys, useFactoryStatus } from "@/lib/factory";
 import { ago, compact, usd } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { AutonomyDialog, ExperimentalBadge } from "./autonomy-dialog";
+import { DrainChip } from "./drain-chip";
 import { FactoryRunButtons, OpenFactoryViewButton } from "./factory-actions";
 import { ChecksColumn, IgnoredColumn, RecentColumn } from "./factory-columns";
+import { FactoryGuideButton } from "./factory-guide";
 import { KillSwitchButton } from "./kill-switch";
+import { LessonsCard } from "./lessons-card";
 import { LOOP_LABEL, MODE_LABEL } from "./meta";
 import { PipelineDiagram } from "./pipeline-diagram";
 import { PullRequestsCard } from "./pull-requests-card";
+import { ScorecardCard } from "./scorecard-card";
+import { SPOT_CHECKS_ANCHOR } from "./spot-checks";
+import { SpotChecksCard } from "./spot-checks-card";
 import { WipChip } from "./wip-chip";
 
 function Meter(props: {
@@ -75,6 +81,8 @@ export function FactoryPanel({ project }: { project: Project }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const { data: f } = useFactoryStatus(projectId);
+  // `#spot-checks`: opened from the inbox's spot-check item.
+  const hash = useLocation({ select: (l) => l.hash });
   const [limitsOpen, setLimitsOpen] = useState(false);
   const refresh = () => void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
   const fail = (title: string) => (e: Error) => toast.error(title, { description: e.message });
@@ -130,7 +138,7 @@ export function FactoryPanel({ project }: { project: Project }) {
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-1">
           <OpenFactoryViewButton projectId={projectId} variant="outline" />
-          {f.loopState === "paused" && (
+          {f.loopState === "paused" && !f.drain && (
             <Button size="sm" onClick={() => resume.mutate()} disabled={resume.isPending}>
               <Play /> Resume
             </Button>
@@ -152,7 +160,13 @@ export function FactoryPanel({ project }: { project: Project }) {
               <FileText /> Vision
             </Link>
           </Button>
-          <KillSwitchButton scope={{ projectId }} on={f.killSwitch} />
+          <FactoryGuideButton />
+          <KillSwitchButton
+            scope={{ projectId }}
+            on={f.killSwitch}
+            drain={f.drain}
+            paused={f.loopState === "paused"}
+          />
         </div>
       </div>
 
@@ -178,7 +192,11 @@ export function FactoryPanel({ project }: { project: Project }) {
             </span>
             <span className="ml-auto flex min-w-0 items-center gap-1.5">
               <WipChip f={f} />
-              <LoopState state={f.loopState} stopped={stopped} />
+              {f.drain && !stopped ? (
+                <DrainChip f={f} />
+              ) : (
+                <LoopState state={f.loopState} stopped={stopped} />
+              )}
             </span>
           </div>
           <PipelineDiagram f={f} />
@@ -238,6 +256,17 @@ export function FactoryPanel({ project }: { project: Project }) {
           <RecentColumn projectId={projectId} recent={f.recent} />
           <IgnoredColumn projectId={projectId} ignored={f.ignored} />
         </div>
+        <SpotChecksCard
+          projectId={projectId}
+          spotChecks={f.spotChecks}
+          focus={hash === SPOT_CHECKS_ANCHOR}
+        />
+        <LessonsCard
+          projectId={projectId}
+          lessons={f.lessons}
+          learning={f.tuning.learnFromReviews}
+        />
+        <ScorecardCard projectId={projectId} />
         {f.lastDigest && (
           <details className="rounded-lg border border-border bg-surface px-3 py-2 text-2xs">
             <summary className="cursor-pointer text-muted-foreground">

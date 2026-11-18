@@ -28,6 +28,8 @@ export function policyFor(opts: SessionOptions): AcpPolicy {
       cwd: opts.cwd,
       extraRoots: opts.additionalDirectories,
       ...(opts.codedenHome ? { codedenHome: opts.codedenHome } : {}),
+      ...(opts.artifactsDir ? { artifactsDir: opts.artifactsDir } : {}),
+      ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
     },
     opts.readOnly ?? false,
     trustedServers(opts),
@@ -176,8 +178,8 @@ export class AcpPolicy {
     return {
       kind: "deny",
       message: this.readOnly
-        ? "This session is read-only: CodeDen's own credential files are off limits. Act through CodeDen tools instead."
-        : "This session has read-only permissions: CodeDen's own credential files are off limits. Report what you found instead.",
+        ? "This session is read-only: CodeDen's own home and credential files are off limits. Act through CodeDen tools instead."
+        : "This session has read-only permissions: CodeDen's own home and credential files are off limits. Report what you found instead.",
     };
   }
 

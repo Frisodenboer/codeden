@@ -8,7 +8,7 @@ import { MockWorld } from "@/lib/api/mock/world";
 import { cronError, describeCron, nextRuns } from "@/lib/cron";
 import { ageShort, duration, subagentStatsParts, subagentStatsTitle, until } from "@/lib/format";
 import { groupInbox, inboxCounts } from "@/lib/inbox";
-import { matchesCombo } from "@/lib/shortcuts";
+import { formatCombo, matchesCombo } from "@/lib/shortcuts";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { inQuietHours, shouldReadAloud, stripForSpeech } from "@/lib/voice/speech-text";
 
@@ -106,15 +106,23 @@ describe("inbox grouping", () => {
     expect(groups.map((g) => g.id)).toEqual([
       "approval",
       "question",
+      // A factory spec waiting for approval (#363) is a decision, with the asks.
+      "spec_approval",
+      // Setup commands changed since a person last saw them (#390) wait for an answer.
+      "setup_change",
       "pr_review",
+      // The factory's merges set aside for a person's look (#380), one item per project.
+      "spot_check",
       "run_failed",
       "triage",
       "automation_result",
+      // An automation switched off because its file changed what it does (#389).
+      "message",
     ]);
     expect(groupInbox(inboxItems, "problems").map((g) => g.id)).toEqual(["run_failed"]);
   });
   it("counts tabs including conflicts", () => {
-    expect(inboxCounts(inboxItems, 1)).toEqual({ all: 7, asks: 4, reviews: 2, problems: 1 });
+    expect(inboxCounts(inboxItems, 1)).toEqual({ all: 12, asks: 6, reviews: 4, problems: 2 });
   });
   it("shows worktrees that couldn't be removed with the problems", () => {
     const base = inboxItems.find((i) => i.kind === "run_failed");
@@ -145,6 +153,23 @@ describe("shortcuts", () => {
     );
     expect(matchesCombo(key({ key: "¡", code: "Digit1", altKey: true }), "alt+1")).toBe(true);
     expect(matchesCombo(key({ key: "\\", code: "Backslash", ctrlKey: true }), "mod+\\")).toBe(true);
+    // The space bar, as Settings records it (push-to-talk).
+    const space = key({ key: " ", code: "Space", ctrlKey: true, shiftKey: true });
+    expect(matchesCombo(space, "mod+shift+space")).toBe(true);
+    expect(matchesCombo(space, "mod+shift+s")).toBe(false);
+    expect(matchesCombo(key({ key: " ", code: "Space" }), "mod+shift+space")).toBe(false);
+  });
+  it("labels the space bar `Space`, like the other named keys", () => {
+    // The modifiers depend on the platform (`Ctrl Shift` or `⌘ ⇧`); the key name doesn't.
+    const keyName = (combo: string) => formatCombo(combo).split(" ").at(-1);
+    expect(keyName("mod+shift+space")).toBe("Space");
+    expect(keyName("alt+space")).toBe("Space");
+    expect(keyName("shift+enter")).toBe("Enter");
+    // Other keys the recorder in Settings saves in lowercase.
+    expect(keyName("mod+f5")).toBe("F5");
+    expect(keyName("alt+tab")).toBe("Tab");
+    expect(keyName("mod+shift+l")).toBe("L");
+    expect(keyName("mod+,")).toBe(",");
   });
 });
 

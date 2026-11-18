@@ -1,20 +1,31 @@
-import { type FactoryItem, type MergeCheck, WorkType } from "@codeden/contracts";
+import {
+  type FactoryItem,
+  type FactoryItemCost,
+  type MergeCheck,
+  type Session,
+  stoppedRetry,
+  WorkType,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { AlertTriangle, RotateCcw, UserCheck } from "lucide-react";
+import { AlertTriangle, UserCheck } from "lucide-react";
 import { toast } from "sonner";
 import { SectionLabel } from "@/components/common/bits";
+import { Markdown } from "@/components/thread/markdown";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
 import { ago } from "@/lib/format";
+import { useSessionLookups } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { CheckPill } from "./factory-columns";
-import { CHECK_HELP, TYPE_LABEL } from "./meta";
+import { costFact, costTitle, hasCost } from "./item-cost";
+import { CHECK_HELP, OUTCOME_LABEL, TYPE_LABEL } from "./meta";
+import { RetryButton } from "./retry-button";
 
 /**
  * Parts of the factory item page and the Factory view's item sheet (§10.1): the first step's
- * result, the item's actions, its merge checks and its session links.
+ * result, the item's actions, its merge checks, its session links and its cost.
  */
 
 /** A link to the builder's or reviewer's session, or a dash when there is none. */
@@ -29,6 +40,63 @@ export function SessionLink({ id, label }: { id: string | null; label: string })
     >
       {label}
     </Link>
+  );
+}
+
+/** What a session did for the item, from its work key. */
+function sessionRole(s: Session): string {
+  if (s.workKey.startsWith("factory:review:")) return "Reviewer";
+  if (s.workKey.startsWith("factory:integrate:")) return "Integrator";
+  return "Builder";
+}
+
+/**
+ * The item's other sessions: earlier attempts, and reviewers or builders that failed and were
+ * replaced. The factory archives those, so they leave the sidebar; they stay reachable here.
+ */
+export function EarlierSessions({ item }: { item: FactoryItem }) {
+  const current = new Set([item.builderSessionId, item.reviewerSessionId]);
+  const ids = item.sessionIds.filter((id) => !current.has(id));
+  const sessions = useSessionLookups(ids);
+  if (ids.length === 0) return null;
+  return (
+    <div className="space-y-1 text-xs" data-testid="item-earlier-sessions">
+      <p className="text-muted-foreground">Earlier sessions</p>
+      <ul className="space-y-0.5">
+        {ids.map((id) => {
+          const s = sessions.get(id);
+          return (
+            <li key={id} className="flex items-baseline justify-between gap-3">
+              <SessionLink id={id} label={s ? `${sessionRole(s)} · ${s.provider}` : "Session"} />
+              {s && (
+                <span
+                  className={cn(
+                    "text-3xs",
+                    s.status === "failed" ? "text-status-failed" : "text-muted-foreground",
+                  )}
+                >
+                  {s.status}
+                  {s.archivedAt && " · archived"}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * What the item cost so far, "≈ $12.40 · 4.1M tokens", with what kind of figure it is on hover;
+ * "No usage yet" before an agent worked on it.
+ */
+export function CostValue({ cost }: { cost: FactoryItemCost | null }) {
+  if (!hasCost(cost)) return <span className="text-muted-foreground">No usage yet</span>;
+  return (
+    <span className="tabular-nums" title={costTitle(cost)} data-testid="item-cost">
+      {costFact(cost)}
+    </span>
   );
 }
 
@@ -64,7 +132,7 @@ export function InvestigationCard({ item }: { item: FactoryItem }) {
       </SectionLabel>
       <div className="rounded-xl border border-border bg-card p-4 text-[13px]">
         <p className={cn("font-medium", ok ? "text-status-done" : "text-status-waiting")}>
-          {inv.outcome.replace("_", " ")}
+          {OUTCOME_LABEL[inv.outcome]}
         </p>
         <p className="mt-1 leading-relaxed">{inv.summary}</p>
         {inv.testPath && (
@@ -72,10 +140,11 @@ export function InvestigationCard({ item }: { item: FactoryItem }) {
             Test: <code className="font-mono">{inv.testPath}</code>
           </p>
         )}
+        {/* The spec (or the reproduction's notes) as the agent wrote it, in Markdown, in full. */}
         {inv.details && (
-          <pre className="mt-2 max-h-64 overflow-auto rounded-md bg-surface p-2 font-sans text-2xs leading-relaxed whitespace-pre-wrap">
-            {inv.details}
-          </pre>
+          <div className="mt-3 border-t border-border pt-3" data-testid="investigation-details">
+            <Markdown>{inv.details}</Markdown>
+          </div>
         )}
       </div>
     </section>
@@ -96,11 +165,6 @@ export function ItemActions({ item, projectId }: { item: FactoryItem; projectId:
     onSuccess: done("Let in: a person merges the result"),
     onError: fail("Couldn't let it in"),
   });
-  const retry = useMutation({
-    mutationFn: () => client.factory.retry(projectId, item.id),
-    onSuccess: done("Queued again"),
-    onError: fail("Couldn't retry"),
-  });
   const setType = useMutation({
     mutationFn: (type: WorkType) => client.factory.setType(projectId, { itemId: item.id, type }),
     onSuccess: done("Pipeline changed"),
@@ -119,17 +183,37 @@ export function ItemActions({ item, projectId }: { item: FactoryItem; projectId:
       </Button>
     );
   }
-  if (item.stage === "rejected" || item.stage === "failed") {
+  const stopped = stoppedRetry(item);
+  if (stopped) {
+    const pr = stopped.pr;
     return (
-      <Button
-        size="sm"
-        variant="outline"
-        className="w-full"
-        onClick={() => retry.mutate()}
-        disabled={retry.isPending}
-      >
-        <RotateCcw /> Retry
-      </Button>
+      <div className="space-y-1.5">
+        {stopped.label && <p className="text-2xs text-muted-foreground">{stopped.label}</p>}
+        <div className="flex gap-1.5">
+          <RetryButton
+            projectId={projectId}
+            item={item}
+            size="sm"
+            variant="outline"
+            className="flex-1"
+          />
+          {/* With its PR open, Retry re-reviews it; starting over is the other choice. */}
+          {pr && (
+            <RetryButton
+              projectId={projectId}
+              item={item}
+              mode="rebuild"
+              size="sm"
+              variant="ghost"
+            />
+          )}
+        </div>
+        {pr && (
+          <p className="text-3xs text-muted-foreground">
+            Retry sends #{pr.number} back to a fresh review; Rebuild starts over and replaces it.
+          </p>
+        )}
+      </div>
     );
   }
   if (!notStarted) return null;

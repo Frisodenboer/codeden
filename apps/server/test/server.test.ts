@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import {
   type NewEvent,
   type ServerToClientMessage,
   SessionSnapshot,
+  SessionTranscriptExport,
   Settings,
   Snapshot,
 } from "@codeden/contracts";
@@ -14,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { type RunningServer, startServer } from "../src";
 import { sampleSessionEvent } from "./helpers";
+import { removeTree } from "./support/remove-tree";
 
 const TOKEN = "t".repeat(64);
 let home: string;
@@ -33,7 +35,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await server.close();
-  rmSync(home, { recursive: true, force: true });
+  await removeTree(home);
 });
 
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -137,6 +139,40 @@ describe("api", () => {
     expect(
       (await fetch(`${server.url}/api/sessions/nope/snapshot`, { headers: auth })).status,
     ).toBe(404);
+  });
+
+  it("exports a session's transcript as Markdown", async () => {
+    for (const e of sampleSessionEvent()) server.store.append([e]);
+    const res = await fetch(`${server.url}/api/sessions/s1/export`, { headers: auth });
+    expect(res.status).toBe(200);
+    const file = SessionTranscriptExport.parse(await res.json());
+    expect(file.fileName).toMatch(/^say-hello-\d{4}-\d{2}-\d{2}\.md$/);
+    expect(file.markdown).toMatch(/^# Say hello\n/);
+    expect(file.markdown).toContain("## Turn 1 · ");
+    expect(file.markdown).toContain("**Agent**\n\nHello world");
+    const missing = await fetch(`${server.url}/api/sessions/nope/export`, { headers: auth });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ error: { code: "session_not_found" } });
+  });
+
+  it("redacts the install token from a session's Markdown export (#315)", async () => {
+    const events = sampleSessionEvent();
+    const done = events.pop() as NewEvent;
+    events.push(
+      agentEventToNewEvent("s1", {
+        type: "item.delta",
+        threadId: "t1",
+        turnId: "u1",
+        itemId: "i1",
+        delta: { type: "text", text: ` (signed in with ${TOKEN})` },
+      }),
+      done,
+    );
+    for (const e of events) server.store.append([e]);
+    const res = await fetch(`${server.url}/api/sessions/s1/export`, { headers: auth });
+    const file = SessionTranscriptExport.parse(await res.json());
+    expect(file.markdown).toContain("**Agent**\n\nHello world (signed in with [redacted])");
+    expect(file.markdown).not.toContain(TOKEN);
   });
 
   it("returns a session's turns in the order they started, not by id", async () => {

@@ -1,8 +1,11 @@
 import type {
   AgentEvent,
   AutonomyLevel,
+  ErrorKind,
   ModelInfo,
   ProviderCapabilities,
+  ProviderHistoryEntry,
+  ProviderHistoryHideResult,
   ProviderInfo,
   ProviderStatus,
   ReasoningEffort,
@@ -45,6 +48,17 @@ export interface ProviderAdapter {
    * `cwd` is an existing folder of the project (the copy is resumed from its own worktree).
    */
   forkConversation?(resumeToken: string, opts: ForkConversationOptions): Promise<string>;
+  /**
+   * Which of `resumeTokens` (conversations CodeDen recorded) the provider's own apps list as the
+   * user's history. Looks at no other conversation. Present exactly when
+   * `capabilities().vendorHistory`.
+   */
+  listVendorHistory?(resumeTokens: string[]): Promise<ProviderHistoryEntry[]>;
+  /**
+   * Hide these conversations from the provider's own apps, keeping them resumable. Touches no
+   * other conversation. Present exactly when `capabilities().vendorHistory`.
+   */
+  hideVendorHistory?(resumeTokens: string[]): Promise<ProviderHistoryHideResult>;
   /** One-shot, tool-less model calls for side jobs (§7.4), when the provider supports them. */
   utilityModel?(): UtilityModel;
   /**
@@ -90,6 +104,13 @@ export interface ProviderSession {
   steer?(input: UserInput): Promise<void>;
   /** Stop the running turn; emits `turn.interrupted`. No-op when idle. */
   interrupt(): Promise<void>;
+  /**
+   * Compact the conversation now, as a turn of its own: `turn.started`, the provider's
+   * compaction notices ("Compacting the conversation…", then "Context compacted" or a failure),
+   * and the turn's end. Adds no user message. Rejects with a `turn_running` `ProviderSessionError`
+   * while a turn runs. Present exactly when `capabilities().compact`.
+   */
+  compact?(): Promise<void>;
   /** Answer an `approval_request` or `user_question` by its `requestId`. */
   respond(requestId: string, response: RuntimeResponse): Promise<void>;
   /**
@@ -153,11 +174,17 @@ export function providerInfo(adapter: ProviderAdapter): ProviderInfo {
   };
 }
 
-/** Error thrown by sessions for invalid calls (unknown request id, turn already running). */
+/**
+ * Error thrown by sessions for invalid calls (unknown request id, turn already running), and by
+ * `openSession` when the provider can't run. `kind` classifies a refused open where the adapter
+ * knows why (`setup`: the CLI is too old; `auth`: it isn't signed in), so CodeDen keeps new work
+ * off the provider instead of trying it again.
+ */
 export class ProviderSessionError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    readonly kind?: ErrorKind,
   ) {
     super(message);
     this.name = "ProviderSessionError";

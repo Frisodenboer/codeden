@@ -9,10 +9,12 @@ import type {
 import { badRequest, conflict, type ServiceError } from "../errors";
 import type { ProjectService } from "../projects/project-service";
 import { type RunnerPort, toServiceError } from "../runner-port";
+import { freezeChecks } from "./checks";
 import { confirmedCheckpoint, forkPointMissing, forkTurn } from "./fork-turn";
 import type { LaunchFork } from "./launcher";
 import { inheritedStarter } from "./origin";
 import type { SessionRepo, StoredStartMeta } from "./repo";
+import { requireGitRepo } from "./start-workspace";
 
 const BUSY = new Set(["running", "waiting"]);
 const NOT_STARTED = new Set(["created", "queued", "starting"]);
@@ -176,6 +178,7 @@ function forkProject(
   if (!source.projectId) throw badRequest("Only agent sessions can be forked", "fork_unsupported");
   const project = projects.get(source.projectId);
   if (project.archivedAt) throw badRequest("The project is archived", "project_archived");
+  requireGitRepo(project);
   return project;
 }
 
@@ -219,6 +222,11 @@ export function forkPlan(
     // The fork continues the same conversation: still planning if the source is, implementing
     // (at its permission level) if the source's plan was approved.
     planMode: source.planMode ?? false,
+    // Read again from the project's own folder, never the source's worktree (§9 Project checks).
+    checks: freezeChecks(project.path, "agent", {
+      untilPass: source.checks?.untilPass,
+      maxRounds: source.checks?.maxRounds,
+    }),
     status: "starting",
     cwd: project.path,
     worktreePath: null,

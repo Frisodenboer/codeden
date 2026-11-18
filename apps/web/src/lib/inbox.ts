@@ -1,4 +1,4 @@
-import type { InboxItem, InboxItemKind } from "@codeden/contracts";
+import { type InboxItem, type InboxItemKind, inboxWaitsOnYou } from "@codeden/contracts";
 
 export type InboxFilter = "all" | "asks" | "reviews" | "problems";
 
@@ -11,7 +11,10 @@ export interface InboxGroup {
 const GROUPS: { id: InboxItemKind; title: string; filter: Exclude<InboxFilter, "all"> }[] = [
   { id: "approval", title: "Approvals", filter: "asks" },
   { id: "question", title: "Questions", filter: "asks" },
+  { id: "spec_approval", title: "Specs to approve", filter: "asks" },
+  { id: "setup_change", title: "Setup changes", filter: "asks" },
   { id: "pr_review", title: "Pull requests ready", filter: "reviews" },
+  { id: "spot_check", title: "Spot-checks", filter: "reviews" },
   { id: "run_failed", title: "Failed runs", filter: "problems" },
   { id: "cleanup_failed", title: "Worktrees not removed", filter: "problems" },
   { id: "triage", title: "Triage decisions", filter: "asks" },
@@ -37,6 +40,20 @@ export function groupInbox(items: InboxItem[], filter: InboxFilter = "all"): Inb
         ),
     }))
     .filter((g) => g.items.length > 0);
+}
+
+/**
+ * A view's items split for the bulk dismiss (§11.1): the notices it dismisses, and the items that
+ * wait on the user (`inboxWaitsOnYou`), which stay. The server applies the same rule.
+ */
+export function splitForDismiss(items: InboxItem[]): { dismiss: InboxItem[]; stay: InboxItem[] } {
+  const dismiss: InboxItem[] = [];
+  const stay: InboxItem[] = [];
+  for (const item of items) {
+    if (item.status !== "open") continue;
+    (inboxWaitsOnYou(item) ? stay : dismiss).push(item);
+  }
+  return { dismiss, stay };
 }
 
 /** Count per filter tab. */

@@ -77,12 +77,14 @@ export const factoryViewRecent: FixtureWorkItem[] = [
     title: "Show delivery estimates on the cart page",
     workKey: "issue:143",
     issue: sf.issue(143, "Delivery estimates"),
-    pr: sf.pr(51, "Delivery estimates", "closed"),
+    pr: sf.pr(51, "Delivery estimates", "open"),
     stage: "failed",
     type: "feature",
     step: "stopped",
     stepMinutesAgo: 140,
+    attempts: 2,
     reason: "Review requested changes twice: the estimate ignores the warehouse cut-off time",
+    note: "Stopped after 2 revise rounds; needs a re-review (Retry)",
     failureKind: "checks",
   },
   {
@@ -125,4 +127,7 @@ export const factoryViewStats: Partial<FactoryStats> = {
   revertedToday: 1,
   medianMergeMs7d: 3.4 * 60 * 60 * 1000,
   merged7d: 11,
+  fastMerges7d: 7,
+  retestedMerges7d: 3,
+  fastReverts7d: 1,
 };

@@ -1,25 +1,33 @@
-import type {
-  Classification,
-  FactoryAdmitRequest,
-  FactoryItem,
-  FactorySetTypeRequest,
-  ReviewVerdict,
-  Session,
+import {
+  type Classification,
+  type FactoryAdmitRequest,
+  type FactoryDismissRequest,
+  type FactoryItem,
+  type FactoryRetryMode,
+  type FactorySetTypeRequest,
+  type ReviewVerdict,
+  type Session,
+  stoppedRetry,
 } from "@codeden/contracts";
 import { badRequest, conflict, notFound } from "../errors";
+import { reviewedHead, verdictHead, withVerdictHead } from "./approval";
 import { sessionsToArchive } from "./cleanup";
 import type { FactoryContext } from "./context";
 import { announceType } from "./intake";
+import type { KeptLessons } from "./lessons";
+import { closeInboxFor } from "./merge";
+import { ownedPr } from "./pr-status";
 import { lateReviewPrompt } from "./prompts";
 import { trackedHead } from "./rebase";
 import { ownershipAfterRetry } from "./rebuild";
 import { approveRecheck, recheckOf, recheckSentFor, withoutRecheck } from "./recheck";
+import { resumeReview } from "./rereview";
 import { environmentBlocked, environmentOnly, withoutStrikes } from "./review-environment";
 
 /**
  * Decisions on work items (§10.1): letting an untrusted issue in, correcting a type, retrying
- * work that stopped, and the independent reviewer's verdict. Each records data the state
- * machine acts on.
+ * or dismissing work that stopped, and the independent reviewer's verdict. Each records data
+ * the state machine acts on.
  */
 
 /** Who made a decision: you (the UI) or the PM (at your request). */
@@ -97,6 +105,7 @@ export async function setType(
     type: req.type,
     classification,
     investigation: null,
+    specApproval: null,
     note: null,
   }));
   if (item.type !== req.type) await announceType(ctx, projectId, updated, classification);
@@ -104,22 +113,52 @@ export async function setType(
 }
 
 /**
- * Run an item that stopped (not reproduced, declined, failed checks, closed) again, with fresh
- * sessions. The earlier attempt's sessions go to `earlierSessionIds`, which the loop archives
- * once none of them is busy, so none is left behind. If they were archived already, nothing
- * is: a session someone restored since stays.
+ * Run an item that stopped (not reproduced, declined, failed checks, closed) again. `rereview`
+ * (the default while its PR is open): the open PR goes straight back to a fresh review of its
+ * current head, with fresh revise rounds; no reproduce or analyze, no second PR. `rebuild` (the
+ * default without one): a fresh attempt from the first step with fresh sessions; its open PR is
+ * closed with a link once the new one is open. A rebuild's earlier sessions go to
+ * `earlierSessionIds`, which the loop archives once none of them is busy, so none is left
+ * behind. If they were archived already, nothing is: a session someone restored since stays.
  */
-export function retry(ctx: FactoryContext, projectId: string, itemId: string): FactoryItem {
+export function retry(
+  ctx: FactoryContext,
+  projectId: string,
+  itemId: string,
+  mode?: FactoryRetryMode,
+  by: DecidedBy = "user",
+): FactoryItem {
   const item = projectItem(ctx, projectId, itemId);
-  if (item.stage !== "rejected" && item.stage !== "failed") {
+  // The shared rule (`stoppedRetry`), with the PR's state as last synced from GitHub.
+  const synced = item.pr ? (ctx.github.prRef(item.projectId, item.pr.number) ?? item.pr) : null;
+  const can = stoppedRetry({ ...item, pr: synced });
+  if (!can) {
     throw conflict(`Only stopped items can be retried (this one is ${item.stage})`, "not_stopped");
+  }
+  const pr = can.pr;
+  if ((mode ?? can.mode) === "rereview") {
+    if (!pr) {
+      throw conflict(
+        `Item ${item.id} has no open pull request to re-review: retry it as a rebuild`,
+        "no_open_pr",
+      );
+    }
+    const who = by === "user" ? "you" : "the PM";
+    return resumeReview(ctx, item, pr, {
+      note: `Retried by ${who}: #${pr.number} goes back to a fresh review`,
+      retry: true,
+    });
   }
   const earlier = item.sessionsArchivedAt ? [] : sessionsToArchive(ctx, item).map((s) => s.id);
   return ctx.store.updateItem(item.id, (i) => ({
     ...i,
     stage: i.type ? "backlog" : "candidate",
+    // From the first step: a fresh analysis, and a fresh approval of its spec when that is on.
     investigation: null,
+    specApproval: null,
     attempts: 0,
+    // A retry is a call to spend more: the per-item cap counts afresh (its cost still shows all).
+    itemBudgetSince: ctx.now().toISOString(),
     review: null,
     checks: [],
     pr: null,
@@ -141,21 +180,93 @@ export function retry(ctx: FactoryContext, projectId: string, itemId: string): F
 }
 
 /**
- * `factory_submit_review`: the independent reviewer's structured verdict. A verdict that comes
- * late is kept too: while a revise round runs, its findings are `forward`ed to the author (the
+ * Dismiss a failed item that holds no open pull request: nothing more is done with it. It is
+ * `rejected`, with your reason or, by default, that you dismissed it and why it had stopped.
+ * One with an open PR waits for that PR to be merged or closed instead.
+ */
+export function dismiss(
+  ctx: FactoryContext,
+  projectId: string,
+  itemId: string,
+  req: FactoryDismissRequest,
+  by: DecidedBy,
+): FactoryItem {
+  const item = projectItem(ctx, projectId, itemId);
+  if (item.stage !== "failed") {
+    throw conflict(`Only failed items can be dismissed (this one is ${item.stage})`, "not_failed");
+  }
+  const open = ownedPr(ctx, item);
+  if (open) {
+    throw conflict(
+      `Its pull request #${open.number} is still open: merge or close it, or retry the item`,
+      "pr_open",
+    );
+  }
+  const who = by === "user" ? "you" : "the PM";
+  const why = item.reason ? ` (it had stopped: ${item.reason})` : "";
+  const dismissed = ctx.store.updateItem(item.id, (i) => ({
+    ...i,
+    stage: "rejected",
+    reason: req.reason ? `Dismissed by ${who}: ${req.reason}` : `Dismissed by ${who}${why}`,
+    failureKind: null,
+    note: null,
+    finishedAt: i.finishedAt ?? ctx.now().toISOString(),
+  }));
+  closeInboxFor(ctx, item.id, "dismissed");
+  return dismissed;
+}
+
+/** Why `factory_submit_review` refuses an approval with security concerns. */
+export const APPROVE_WITH_CONCERNS =
+  "Not recorded: an `approve` can't list `security.concerns`, because they block the merge. If this pull request must fix them, submit `request_changes`. If they can wait, move them to `followUps` (tracked as issues once it merges, never a reason to hold it up) and submit `approve` again.";
+
+/**
+ * `factory_submit_review`: the independent reviewer's structured verdict. An approval can't
+ * list security concerns (they block the merge; what can wait goes in `followUps`). A verdict
+ * that comes late is kept too: while a revise round runs, its findings are `forward`ed to the author (the
  * caller sends them); on a failed item it is recorded for whoever picks the work up. A request
  * for changes that only the reviewer's own environment stands behind is never recorded or
- * forwarded (`review-environment.ts`).
+ * forwarded (`review-environment.ts`). The caller then keeps its lessons (`keepLessons`) for the
+ * `item` returned, whatever happened to the verdict: they are about the repository, not this
+ * pull request.
  */
 export function submitReview(
   ctx: FactoryContext,
   session: Session,
   verdict: ReviewVerdict,
-): { recorded: boolean; message: string; forward?: { sessionId: string; text: string } } {
+): ReviewOutcome & { item: FactoryItem } {
   const item = session.projectId
     ? ctx.store.items(session.projectId).find((i) => i.reviewerSessionId === session.id)
     : undefined;
   if (!item) throw badRequest("You are not reviewing a factory pull request", "not_a_reviewer");
+  // Security concerns block the merge, so an approval listing one contradicts itself (#339).
+  // Refused before anything is kept, lessons included: the reviewer submits again.
+  if (verdict.verdict === "approve" && verdict.security.concerns.length > 0) {
+    throw badRequest(APPROVE_WITH_CONCERNS, "approve_with_concerns");
+  }
+  return { ...settleVerdict(ctx, item, verdict), item };
+}
+
+/** The reviewer's answer, with what became of its lessons (`keepLessons`). */
+export function withKeptLessons<T extends { message: string }>(res: T, lessons: KeptLessons): T {
+  if (lessons.dropped) return { ...res, message: `${res.message} ${lessons.dropped}.` };
+  if (lessons.kept === 0) return res;
+  const kept = lessons.kept === 1 ? "1 lesson" : `${lessons.kept} lessons`;
+  return { ...res, message: `${res.message} Kept ${kept} for later builders and reviewers.` };
+}
+
+export type ReviewOutcome = {
+  recorded: boolean;
+  message: string;
+  forward?: { sessionId: string; text: string };
+};
+
+/** What a reviewer's verdict does to its item. */
+function settleVerdict(
+  ctx: FactoryContext,
+  item: FactoryItem,
+  verdict: ReviewVerdict,
+): ReviewOutcome {
   // Only the reviewer's own environment stands behind it: no cause in the PR (#206).
   if (environmentOnly(verdict) && (item.stage === "verifying" || item.stage === "building")) {
     return environmentBlocked(ctx, item);
@@ -169,7 +280,12 @@ export function submitReview(
     };
   }
   if (item.stage === "failed") {
-    ctx.store.updateItem(item.id, (i) => ({ ...i, review: verdict }));
+    const at = ctx.now().toISOString();
+    ctx.store.updateItem(item.id, (i) => ({
+      ...i,
+      review: verdict,
+      nudges: withVerdictHead(i.nudges, reviewedHead(i), at),
+    }));
     return {
       recorded: true,
       message: `Verdict recorded on the failed item (${verdict.verdict}); it stays with the pull request for whoever picks it up.`,
@@ -189,11 +305,12 @@ export function submitReview(
   ctx.store.updateItem(item.id, (i) => {
     const { rereview_sent: _s, reviewer: _r, ...rest } = withoutStrikes(i.nudges);
     const keep = recheck && verdict.verdict === "approve" && i.review;
-    return {
-      ...i,
-      review: keep ? i.review : verdict,
-      nudges: keep ? approveRecheck(rest, at) : withoutRecheck(rest),
-    };
+    const nudges = keep ? approveRecheck(rest, at) : withoutRecheck(rest);
+    // The head it covers: the one the reviewer was asked about, never a newer one that came
+    // while it worked (`approval.ts`); a re-check's approval, the head it re-checked. Only that
+    // head merges on an approval, and a stopped item whose PR moves past it is reviewed again.
+    const covers = keep ? recheckSentFor(i) || verdictHead(i) : reviewedHead(i);
+    return { ...i, review: keep ? i.review : verdict, nudges: withVerdictHead(nudges, covers, at) };
   });
   return {
     recorded: true,

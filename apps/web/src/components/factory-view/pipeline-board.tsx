@@ -2,8 +2,11 @@ import type { FactoryStatus } from "@codeden/contracts";
 import { ChevronDown, ChevronRight, UserRound } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { InfoHint } from "@/components/common/info-hint";
+import { FactoryGuideLink } from "@/components/factory/factory-guide";
+import { GUIDE_ANCHOR } from "@/lib/factory-guide";
 import { cn } from "@/lib/utils";
 import { useWide } from "./hooks";
+import { NeedsYouCard } from "./need-actions";
 import { ScoutCard } from "./scout-card";
 import {
   describeMoves,
@@ -48,10 +51,18 @@ function Cards({
   cards: ViewCard[];
   now: number;
   onOpen: (card: ViewCard) => void;
-  empty?: string;
+  /** "Nothing here", with a link to the guide's section about this stage. */
+  empty?: { text: string; guide: string };
 }) {
   if (cards.length === 0)
-    return empty ? <p className="px-1 py-2 text-2xs text-muted-foreground/70">{empty}</p> : null;
+    return empty ? (
+      <p className="px-1 py-2 text-2xs text-muted-foreground/70">
+        {empty.text} ·{" "}
+        <FactoryGuideLink section={empty.guide} className="text-muted-foreground">
+          how it works
+        </FactoryGuideLink>
+      </p>
+    ) : null;
   return (
     <ul className="flex flex-col gap-1.5">
       {cards.map((c) => (
@@ -144,23 +155,31 @@ function Stage({
   );
 }
 
-/** The lane of work waiting on a person: escalated, failed, and anything stuck. */
+/**
+ * The lane of work waiting on a person (`factoryNeed`): PRs to merge, stopped work to retry or
+ * dismiss, agents' questions. Each card says what it needs and offers the action.
+ */
 function NeedsYou({
   cards,
   now,
   onOpen,
   wide,
+  projectId,
 }: {
   cards: ViewCard[];
   now: number;
   onOpen: (card: ViewCard) => void;
   wide: boolean;
+  projectId: string;
 }) {
   const headingId = useId();
   if (cards.length === 0)
     return (
       <p className="flex items-center gap-1.5 px-1 text-2xs text-muted-foreground">
-        <UserRound className="size-3" aria-hidden /> Nothing failed or waits on you.
+        <UserRound className="size-3" aria-hidden /> Nothing waits on you.
+        <FactoryGuideLink section={GUIDE_ANCHOR.needsYou} className="text-muted-foreground">
+          What lands here?
+        </FactoryGuideLink>
       </p>
     );
   return (
@@ -184,8 +203,14 @@ function NeedsYou({
           {cards.length}
         </span>
         <span className="hidden truncate font-normal text-muted-foreground sm:inline">
-          Failed or escalated work that waits for a person
+          Work only a person can move on: merge, retry or dismiss, answer, or approve a spec
         </span>
+        <FactoryGuideLink
+          section={GUIDE_ANCHOR.needsYou}
+          className="ml-auto shrink-0 font-normal whitespace-nowrap"
+        >
+          Why is this here?
+        </FactoryGuideLink>
       </h2>
       <ul
         className={cn(
@@ -196,7 +221,7 @@ function NeedsYou({
       >
         {cards.map((c) => (
           <li key={c.item.id}>
-            <ViewCardButton card={c} now={now} onOpen={onOpen} />
+            <NeedsYouCard card={c} now={now} onOpen={onOpen} projectId={projectId} />
           </li>
         ))}
       </ul>
@@ -231,7 +256,13 @@ export function PipelineBoard({
       >
         {announcement}
       </div>
-      <NeedsYou cards={pipeline.needsYou} now={now} onOpen={onOpen} wide={wide} />
+      <NeedsYou
+        cards={pipeline.needsYou}
+        now={now}
+        onOpen={onOpen}
+        wide={wide}
+        projectId={f.projectId}
+      />
       <div
         // Six columns that never squeeze a card below a readable width: past that the pipeline
         // scrolls sideways instead.
@@ -254,12 +285,18 @@ export function PipelineBoard({
               last={i === VIEW_STAGES.length - 1}
             >
               <div className="flex flex-col gap-1.5">
-                {stage.id === "intake" && scout && <ScoutCard scout={scout} />}
+                {stage.id === "intake" && scout && (
+                  <ScoutCard scout={scout} projectId={f.projectId} />
+                )}
                 <Cards
                   cards={cards}
                   now={now}
                   onOpen={onOpen}
-                  empty={stage.id === "intake" && scout ? undefined : "Nothing here"}
+                  empty={
+                    stage.id === "intake" && scout
+                      ? undefined
+                      : { text: "Nothing here", guide: GUIDE_ANCHOR[stage.id] }
+                  }
                 />
                 {stage.id === "intake" && ignored > 0 && (
                   <p

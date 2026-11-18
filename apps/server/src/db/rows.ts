@@ -4,6 +4,7 @@ import {
   type AutomationRun,
   InboxItem,
   type ItemRecord,
+  inboxAttempts,
   Project,
   Session,
   type Thread,
@@ -37,8 +38,12 @@ export function projectToRow(p: Project): ProjectRow {
     name: p.name,
     slug: p.slug,
     path: p.path,
+    // Events written before the flag existed carry none: git, until the next detection.
+    isGitRepo: p.isGitRepo ?? true,
     defaultBranch: p.defaultBranch,
     defaultProvider: p.defaultProvider,
+    defaultModel: p.defaultModel,
+    defaultEffort: p.defaultEffort,
     autonomy: p.autonomy,
     autonomyMode: p.autonomyMode,
     visionPath: p.visionPath,
@@ -46,6 +51,8 @@ export function projectToRow(p: Project): ProjectRow {
     killSwitch: p.killSwitch,
     timezone: p.timezone,
     agentCiEnv: p.agentCiEnv,
+    // Events written before the setting existed carry none: those projects run locally.
+    executionBackend: p.execution?.backend ?? "local",
     pinned: p.pinned,
     sortOrder: p.sortOrder,
     github: p.kind === "github" ? p.github : null,
@@ -57,9 +64,10 @@ export function projectToRow(p: Project): ProjectRow {
 }
 
 export function rowToProject(r: ProjectRow): Project {
-  const { github, factoryLimits, remoteWarning, ...rest } = r;
+  const { github, factoryLimits, remoteWarning, executionBackend, ...rest } = r;
   return Project.parse({
     ...rest,
+    execution: { backend: executionBackend },
     factoryLimits: factoryLimits ?? undefined,
     ...(r.kind === "github" ? { github } : {}),
     ...(remoteWarning ? { remoteWarning } : {}),
@@ -71,10 +79,13 @@ export function sessionToRow(s: Session): Omit<SessionRow, "usage" | "startMeta"
   return {
     ...s,
     planMode: s.planMode ?? false,
+    checks: s.checks ?? null,
     result: s.result ?? null,
     archivedAt: s.archivedAt ?? null,
     worktreeRemovedAt: s.worktreeRemovedAt ?? null,
     forkedFrom: s.forkedFrom ?? null,
+    startError: s.startError ?? null,
+    mcpServers: s.mcpServers ?? null,
   };
 }
 
@@ -83,7 +94,7 @@ export function rowToSession(r: SessionRow): Session {
 }
 
 export function inboxToRow(i: InboxItem): InboxRow {
-  return { ...i };
+  return { ...i, attempts: inboxAttempts(i) };
 }
 
 export function rowToInbox(r: InboxRow): InboxItem {
@@ -91,15 +102,21 @@ export function rowToInbox(r: InboxRow): InboxItem {
 }
 
 export function automationToRow(a: Automation): AutomationRow {
-  return { ...a, workKey: a.workKey ?? null, createdBy: a.createdBy ?? null };
+  return {
+    ...a,
+    workKey: a.workKey ?? null,
+    createdBy: a.createdBy ?? null,
+    approvedAutonomy: a.approvedAutonomy ?? null,
+  };
 }
 
 export function rowToAutomation(r: AutomationRow): Automation {
-  const { workKey, createdBy, ...rest } = r;
+  const { workKey, createdBy, approvedAutonomy, ...rest } = r;
   return Automation.parse({
     ...rest,
     ...(workKey === null ? {} : { workKey }),
     ...(createdBy === null ? {} : { createdBy }),
+    ...(approvedAutonomy === null ? {} : { approvedAutonomy }),
   });
 }
 

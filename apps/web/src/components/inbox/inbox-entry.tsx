@@ -1,9 +1,10 @@
-import type { InboxItem } from "@codeden/contracts";
+import { type InboxItem, InboxSettlement } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
 import { QuestionCard } from "@/components/thread/cards/question-card";
+import { Markdown } from "@/components/thread/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ago } from "@/lib/format";
 import { platform } from "@/lib/platform";
@@ -29,7 +30,11 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
 
 /** The mirrored approval or question, answered with the same card as the transcript. */
 function MirroredRequest({ item }: { item: InboxItem }) {
-  const { transcript } = useTranscript(item.sessionId ?? undefined);
+  // The latest turn, reaching back to the request if it is older.
+  const { transcript } = useTranscript(item.sessionId ?? undefined, {
+    turns: 1,
+    ...(item.itemId ? { item: item.itemId } : {}),
+  });
   const mirrored = item.itemId ? transcript?.items[item.itemId]?.item : undefined;
   if (!item.sessionId) return null;
   if (!transcript) return <Skeleton className="h-24 w-full rounded-xl" />;
@@ -46,6 +51,12 @@ function MirroredRequest({ item }: { item: InboxItem }) {
       {item.body && <p className="mt-1 text-[13px] text-muted-foreground">{item.body}</p>}
     </div>
   );
+}
+
+/** Why CodeDen settled the item by itself ("PR #12 merged"), when it did. */
+function settledNote(item: InboxItem): string | null {
+  const parsed = InboxSettlement.safeParse(item.resolution);
+  return parsed.success ? parsed.data.note : null;
 }
 
 /** DOM id of an inbox entry (a conflict card too), for scrolling it into view. */
@@ -121,9 +132,18 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
       ) : (
         <div className="rounded-xl border border-border bg-card px-4 py-3">
           <h3 className="text-[14px] font-medium">{item.title}</h3>
-          {item.body && (
-            <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{item.body}</p>
-          )}
+          {item.body &&
+            // Changed setup commands come as a code block to read before allowing them; other
+            // bodies keep their line breaks (a changed automation's diff, a PM's change list).
+            (item.kind === "setup_change" ? (
+              <div className="mt-2 text-[13px]">
+                <Markdown>{item.body}</Markdown>
+              </div>
+            ) : (
+              <p className="mt-1 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-muted-foreground">
+                {item.body}
+              </p>
+            ))}
           {item.kind === "pr_review" && !resolved && <PrReviewStatus item={item} />}
           {!resolved && (
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -133,6 +153,7 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
           {resolved && (
             <p className="mt-2 text-2xs text-status-done">
               Resolved {item.resolvedAt ? ago(item.resolvedAt) : ""}
+              {settledNote(item) && ` · ${settledNote(item)}`}
             </p>
           )}
         </div>

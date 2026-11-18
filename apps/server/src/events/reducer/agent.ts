@@ -14,12 +14,15 @@ import {
   inboxForRequest,
   isOpenRequest,
   isRequestItem,
+  openRunFailed,
   type RequestItem,
   requestInboxId,
   requestResolution,
+  runFailedAgain,
   runFailedInbox,
 } from "./items";
 import { awaitsRetryDecision } from "./retry";
+import { isFactorySigninFailure, signinFailed, signinWorks } from "./signin";
 import type { Mutation, ProjectionReader } from "./types";
 import { accumulateUsage, hasTokenCounts, mergeLatestUsage } from "./usage";
 
@@ -46,24 +49,29 @@ export function reduceAgentEvent(
         ...(event.title !== undefined ? { title: event.title } : {}),
         // The agent left (or entered) plan mode itself, e.g. once its plan was approved.
         ...(event.planMode !== undefined ? { planMode: event.planMode } : {}),
+        // The MCP servers' live state, replaced whole (`capabilities.mcpStatus`).
+        ...(event.mcpServers !== undefined ? { mcpServers: event.mcpServers } : {}),
       }));
       break;
     case "thread.started":
       onThreadStarted(d, sessionId, event, ts);
       break;
-    case "turn.started":
+    case "turn.started": {
+      const existing = d.getTurn(sessionId, event.turnId);
       d.putTurn({
-        ...(d.getTurn(sessionId, event.turnId) ?? { usage: null, error: null }),
+        ...(existing ?? { usage: null, error: null }),
         id: event.turnId,
         threadId: event.threadId,
         sessionId,
         status: "running",
-        startedAt: d.getTurn(sessionId, event.turnId)?.startedAt ?? ts,
+        startedAt: existing?.startedAt ?? ts,
         completedAt: null,
         forkPoint: null,
+        kind: event.kind ?? existing?.kind ?? null,
       });
       if (isRootThread(d, sessionId, event.threadId)) setStatus(d, sessionId, "running", ts);
       break;
+    }
     case "turn.completed":
     case "turn.failed":
     case "turn.interrupted":
@@ -151,19 +159,32 @@ function onTurnEnded(
   if (!isRootThread(d, sessionId, event.threadId)) return;
   if (event.type === "turn.completed") {
     setStatus(d, sessionId, "idle", ts);
+    const session = d.getSession(sessionId)?.session;
+    if (session) signinWorks(d, session, ts);
   } else if (event.type === "turn.interrupted") {
     setStatus(d, sessionId, event.reason === "runner_restart" ? "interrupted" : "idle", ts);
   } else {
     const current = d.getSession(sessionId)?.session;
-    if (current && awaitsRetryDecision(current, event.error)) {
+    // A failed compaction leaves the conversation as it was: the session stays idle with the
+    // turn's error, and nothing continues or retries it (compacting again is up to the user).
+    if (turn?.kind === "compact" || (current && awaitsRetryDecision(current, event.error))) {
       setStatus(d, sessionId, "idle", ts);
       return;
     }
     setStatus(d, sessionId, "failed", ts);
     const session = d.getSession(sessionId)?.session;
-    if (session) {
+    if (session && isFactorySigninFailure(session, event.error)) {
+      // The factory moves the work elsewhere; the user gets the provider's one item.
+      signinFailed(d, session, event.error.message, ts);
+    } else if (session) {
       const id = `inbox:${sessionId}:${event.turnId}:failed`;
-      if (!d.getInbox(id)) {
+      // One item per run: a session whose earlier failure is still open updates that item.
+      const open = openRunFailed(d.openInboxForSession(sessionId));
+      if (d.getInbox(id)) {
+        // Already raised for this turn.
+      } else if (open) {
+        d.putInbox(runFailedAgain(open, event.error.message, ts));
+      } else {
         d.putInbox(runFailedInbox(session, id, event.error.message, event.threadId, ts));
       }
     }

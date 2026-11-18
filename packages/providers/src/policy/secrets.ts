@@ -4,19 +4,22 @@ import type { WordPaths } from "./shell";
 
 /**
  * Secrets rules of the risk classifier (§11.2): which words of a command read a credentials
- * file, and which commands dump the environment. Writing a secrets file inside the worktree is
- * not access (`cp .env.example .env`); reading one is.
+ * file (`./env-dumps` has the commands that dump the environment). Writing a secrets file inside
+ * the worktree is not access (`cp .env.example .env`); reading one is.
  */
 
 /**
  * The argument as a path, or undefined when it can't be one: inline code, multi-line text
  * or anything with shell or code punctuation (`selected={row.key`) is not a file name. A
- * variable in braces (`${HOME}/.env`) is a path, and so is an option's value: `--file=x`, or
- * PowerShell's colon-bound `-Path:x` and `-LiteralPath:x`.
+ * variable in braces (`${HOME}/.env`, PowerShell's `${env:USERPROFILE}\.aws\credentials`) is a
+ * path, and so is an option's value: `--file=x`, or PowerShell's colon-bound `-Path:x` and
+ * `-LiteralPath:x`.
  */
 export function asPath(arg: string): string | undefined {
   const value = arg.replace(/^-+[a-z-]*=/i, "").replace(/^-[a-z][a-z-]*:(?=.)/i, "");
-  if (!value || /[\n\r{}()<>|;=`]/.test(value.replace(/\$\{\w+\}/g, ""))) return undefined;
+  if (!value || /[\n\r{}()<>|;=`]/.test(value.replace(/\$\{(?:env:)?\w+\}/gi, ""))) {
+    return undefined;
+  }
   return value;
 }
 
@@ -67,13 +70,23 @@ export function secretArgument(
     if (w.pattern || written.includes(w.text)) return false;
     const candidates = w.arg >= 0 ? paths(args[w.arg] as string, w.from) : [w.text];
     return candidates.some((word) =>
-      braceAlternatives(word).some((alt) => {
-        const value = asPath(alt);
-        return value !== undefined && isSecret(value);
-      }),
+      braceAlternatives(word).some((alt) =>
+        [alt, uploaded(alt)].some((form) => {
+          const value = asPath(form);
+          return value !== undefined && isSecret(value);
+        }),
+      ),
     );
   });
   return found?.text;
+}
+
+/**
+ * The file an upload word names (`curl -F file=@x`, `--data-binary @x`, `--data=@x`): the word
+ * without its option, field name and `@`. Unchanged when it has no `@`.
+ */
+function uploaded(word: string): string {
+  return word.replace(/^(-+[a-z-]*=)?([\w.-]*=)?@(?=.)/i, "");
 }
 
 /** The most words one argument's brace expansion is followed to. */
@@ -103,20 +116,4 @@ export function toolOutputs(bin: string, args: string[]): string[] {
   if (bin !== "openssl" && bin !== "ssh-keygen") return [];
   const flags = bin === "openssl" ? ["-out", "-keyout"] : ["-f"];
   return args.flatMap((a, i) => (flags.includes(a) && args[i + 1] ? [args[i + 1] as string] : []));
-}
-
-/** Variable names that may hold a credential. */
-const SECRET_VAR = /key|token|secret|passw|pwd|credential|auth|private|session|cookie/i;
-
-/**
- * True for `printenv` and `Get-ChildItem env:` listings. Printing named variables that don't
- * look like credentials (`printenv PATH`, `Get-ChildItem env:NODE_ENV`) is not a dump.
- */
-export function dumpsEnvironment(bin: string, args: string[]): boolean {
-  const named = (names: string[]) =>
-    names.length > 0 && names.every((n) => /^\w+$/.test(n) && !SECRET_VAR.test(n));
-  if (bin === "printenv") return !named(args.filter((a) => !a.startsWith("-")));
-  if (!/^(get-childitem|gci|ls|dir)$/.test(bin)) return false;
-  const drives = args.filter((a) => /^env:/i.test(a));
-  return drives.length > 0 && !named(drives.map((a) => a.slice(4)));
 }

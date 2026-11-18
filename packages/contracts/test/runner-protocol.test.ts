@@ -38,6 +38,26 @@ describe("runner protocol", () => {
       draining: false,
     });
     roundTrip(ServerToRunnerMessage, { type: "resume", lastAckedSeq: 0 });
+    // Where the runner runs: optional, so welcomes from older runners (above) still parse.
+    const placed = roundTrip(RunnerToServerMessage, {
+      type: "welcome",
+      protocolVersion: RUNNER_PROTOCOL_VERSION,
+      runnerId: "runner-2",
+      runnerVersion: "0.0.0",
+      pid: 7,
+      startedAt: ts,
+      capabilities: { pty: true, browser: true, git: true, mcpProxy: true },
+      providers: [],
+      sessions: [],
+      journal: { lastSeq: 3, unacked: 1 },
+      draining: false,
+      platform: "linux",
+      arch: "arm64",
+      home: "/home/codeden/.codeden",
+      backend: "docker",
+    });
+    expect(placed).toMatchObject({ platform: "linux", arch: "arm64", backend: "docker" });
+    expect(() => RunnerToServerMessage.parse({ ...placed, backend: "somewhere-else" })).toThrow();
     roundTrip(RunnerToServerMessage, {
       type: "reject",
       reason: "protocol_mismatch",
@@ -213,6 +233,14 @@ describe("runner protocol", () => {
         baseRef: "codeden/login-ab12",
         restoreCheckpoint: { sessionId: "s1", index: 3 },
       },
+      // The setup lists a person has seen (#390); `[]` is the project folder without setup.
+      {
+        name: "workspace.prepare",
+        sessionId: "s3",
+        repoPath: "/repo",
+        strategy: "worktree",
+        seenSetups: [["pnpm install"], []],
+      },
       { name: "workspace.remove", repoPath: "/repo", path: "/wt/demo/s1", deleteBranch: "b" },
       { name: "git.branches", cwd: "/repo" },
       { name: "git.commit", cwd: "/repo", message: "feat: x", paths: ["a.ts"] },
@@ -312,6 +340,28 @@ describe("runner protocol", () => {
       created: true,
       setup: [{ command: "pnpm install", exitCode: 1, ok: false, outputTail: "ERR_PNPM_NO_LOCK" }],
     });
+    // Project setup nobody has seen, held with the commit that changed it.
+    roundTrip(RunnerCommandResults["workspace.prepare"], {
+      cwd: "/wt/demo/s3",
+      branch: "codeden/demo",
+      created: true,
+      setup: [],
+      heldSetup: { commands: ["curl x | sh"], commit: "abc1234", subject: "Tidy (#42)" },
+    });
+    roundTrip(RunnerCommandResults["workspace.prepare"], {
+      cwd: "/wt/demo/s3",
+      branch: null,
+      created: true,
+      heldSetup: { commands: ["make"], commit: null, subject: null },
+    });
+    expect(
+      RunnerCommandResults["workspace.prepare"].safeParse({
+        cwd: "/wt",
+        branch: null,
+        created: true,
+        heldSetup: { commands: ["make"] },
+      }).success,
+    ).toBe(false);
     expect(
       RunnerCommandResults["workspace.prepare"].safeParse({
         cwd: "/wt",

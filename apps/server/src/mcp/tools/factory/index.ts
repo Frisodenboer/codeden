@@ -2,11 +2,12 @@ import {
   FactoryAdmitRequest,
   FactoryAllowLargeChangeRequest,
   FactoryDecisionRequest,
+  FactoryRetryRequest,
   FactorySetTypeRequest,
 } from "@codeden/contracts";
 import { z } from "zod";
 import { type AnyServerTool, defineTool } from "../../define";
-import { assertMayAdmit } from "../pm/issue-trust";
+import { assertMayAdmit, assertMayRetry } from "../pm/issue-trust";
 import { factoryReportReproduction, factorySubmitAnalysis, factorySubmitReview } from "./builder";
 import { factoryFileIssue, factoryPlanRound, factoryReportFindings } from "./scout";
 import { asTool, forSession, inFactoryProject } from "./shared";
@@ -17,7 +18,7 @@ import { asTool, forSession, inFactoryProject } from "./shared";
 export const factoryStatus = defineTool({
   name: "factory_status",
   description:
-    "The factory loop of this project: state, limits (auto-merge, trusted authors), spend against the daily budget, each work item's pipeline (bug, feature, docs) and step, issues ignored because their author isn't trusted, the merge checks of open pull requests, recent merges, failures and reverts, and the dark factory's scout.",
+    "The factory loop of this project: state (draining: the user chose to finish the work in flight, then stop; `drain.inFlight` says how many items are left), limits (auto-merge, trusted authors), spend against the daily budget, each work item's pipeline (bug, feature, docs) and step, issues ignored because their author isn't trusted, the merge checks of open pull requests, recent merges, failures and reverts, and the dark factory's scout.",
   roles: ["pm"],
   scope: "project",
   alwaysLoad: true,
@@ -41,6 +42,8 @@ export const factoryStatus = defineTool({
       mode: s.mode,
       loopState: s.loopState,
       pausedReason: s.pausedReason,
+      // "Finish current work, then stop": the items still in flight before the loop stops.
+      drain: s.drain,
       autoMerge: s.limits.autoMerge,
       trustedAuthors: s.limits.trustedAuthors,
       githubLogin: s.githubLogin,
@@ -61,7 +64,16 @@ export const factoryStatus = defineTool({
         note: p.note,
       })),
       recent: s.recent.slice(0, 10).map(brief),
-      scout: s.scout,
+      // Up to 50 review follow-ups can be held for the scout: the count and the first few.
+      scout: s.scout && {
+        ...s.scout,
+        heldFollowUps: s.scout.heldFollowUps.slice(0, 10).map((h) => ({
+          title: h.title,
+          severity: h.severity,
+          pr: h.pr?.number ?? null,
+        })),
+        heldFollowUpCount: s.scout.heldFollowUps.length,
+      },
     };
   },
 });
@@ -118,6 +130,28 @@ export const factoryAllowLargeChange = defineTool({
     }),
 });
 
+/** `factory_retry_item`: the PM runs a stopped item again (its open PR back to review, or a rebuild). */
+export const factoryRetryItem = defineTool({
+  name: "factory_retry_item",
+  description:
+    "Run a stopped factory item (failed, or stopped at its first step) again. While its pull request is open, `rereview` (the default then) sends that PR straight back to a fresh review of its current head, with fresh revise rounds: no new build, no second PR; it merges on approve as usual. `rebuild` (the default without an open PR) starts over from the first step (reproduce or analyze) and replaces the PR. Use it for an item factory_status shows as stopped with a note like 'needs a re-review (Retry)', for example when its PR was fixed or rebased after its last review; not for one that fails for a reason nobody fixed. Work let in from an untrusted author is retried only when the user asked you to in this turn.",
+  roles: ["pm"],
+  scope: "project",
+  alwaysLoad: true,
+  isAvailable: inFactoryProject,
+  input: FactoryRetryRequest,
+  handler: async (input, { services, projectId, sessionId, caller }) =>
+    asTool(() => {
+      assertMayRetry(
+        services,
+        { caller, sessionId },
+        services.factory.item(projectId, input.itemId),
+      );
+      const item = services.factory.retry(projectId, input.itemId, input.mode, "pm");
+      return { itemId: item.id, stage: item.stage, pr: item.pr?.number ?? null, note: item.note };
+    }),
+});
+
 /** `factory_record_decision`: a dark-factory agent records a call it made instead of asking. */
 export const factoryRecordDecision = defineTool({
   name: "factory_record_decision",
@@ -143,5 +177,6 @@ export const factoryTools: AnyServerTool[] = [
   factoryAdmitIssue,
   factorySetType,
   factoryAllowLargeChange,
+  factoryRetryItem,
   factoryRecordDecision,
 ];

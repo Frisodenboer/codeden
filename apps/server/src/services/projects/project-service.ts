@@ -21,7 +21,14 @@ import { projects } from "../../db/schema";
 import type { EventStore } from "../../events/store";
 import { badRequest, conflict, notFound, ServiceError } from "../errors";
 import type { Exec } from "../exec";
-import { detectProject, isDirectory, normalizeCloneUrl, redactUrls, sameRealPath } from "./detect";
+import {
+  detectPlainFolder,
+  detectProject,
+  isDirectory,
+  normalizeCloneUrl,
+  redactUrls,
+  sameRealPath,
+} from "./detect";
 import { type Reconciled, reconcileProject } from "./reconcile";
 
 export { redactUrls };
@@ -50,6 +57,30 @@ export function slugify(name: string): string {
 
 const samePath = (a: string, b: string) =>
   process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+type DefaultAgent = Pick<Project, "defaultProvider" | "defaultModel" | "defaultEffort">;
+
+/**
+ * A project's default provider, model and effort after an update. A model id belongs to its
+ * provider, so a new default provider without a model in the same update clears the model and
+ * effort; a model or effort without a default provider is refused.
+ */
+export function defaultAgent(current: DefaultAgent, patch: UpdateProjectRequest): DefaultAgent {
+  const provider =
+    patch.defaultProvider !== undefined ? patch.defaultProvider : current.defaultProvider;
+  const keep = provider === current.defaultProvider;
+  const model =
+    patch.defaultModel !== undefined ? patch.defaultModel : keep ? current.defaultModel : null;
+  const effort =
+    patch.defaultEffort !== undefined ? patch.defaultEffort : keep ? current.defaultEffort : null;
+  if (provider === null && (model !== null || effort !== null)) {
+    throw badRequest(
+      "A default model or effort needs a default provider",
+      "default_provider_required",
+    );
+  }
+  return { defaultProvider: provider, defaultModel: model, defaultEffort: effort };
+}
 
 /** Projects: add from a local folder or a git clone, update, archive (§9, §14 step 5). */
 export class ProjectService {
@@ -101,7 +132,7 @@ export class ProjectService {
     const current = this.get(id);
     const next = { ...current, updatedAt: new Date().toISOString() } as Project;
     if (patch.name !== undefined) next.name = patch.name;
-    if (patch.defaultProvider !== undefined) next.defaultProvider = patch.defaultProvider;
+    Object.assign(next, defaultAgent(current, patch));
     if (patch.autonomy !== undefined) next.autonomy = patch.autonomy;
     if (patch.timezone !== undefined) next.timezone = patch.timezone;
     if (patch.defaultBranch !== undefined) next.defaultBranch = patch.defaultBranch;
@@ -109,6 +140,16 @@ export class ProjectService {
     if (patch.pinned !== undefined) next.pinned = patch.pinned;
     // Applies to agent sessions opened from now on; running ones keep the environment they have.
     if (patch.agentCiEnv !== undefined) next.agentCiEnv = patch.agentCiEnv;
+    // Applies to sessions started from now on; running ones stay where they run.
+    if (patch.execution !== undefined) {
+      if (patch.execution.backend === "docker" && current.kind !== "github") {
+        throw badRequest(
+          "Docker sandboxes need a GitHub project: each container clones the repository from GitHub",
+          "backend_unavailable",
+        );
+      }
+      next.execution = { backend: patch.execution.backend };
+    }
     this.deps.store.append([
       { type: "project.updated", sessionId: null, payload: { project: next } },
     ]);
@@ -174,6 +215,23 @@ export class ProjectService {
     }
     const detected = await detectProject(this.deps.exec, before.path);
     // Re-read: another change (a rename, a pin) may have landed while git ran.
+    return this.apply(id, detected);
+  }
+
+  /**
+   * `refresh` at once, without running git, for a folder git can't find a checkout for
+   * (`detectPlainFolder`); null when only git can tell, or the folder is missing. Server start
+   * runs it before it serves anything, so a plain folder never reads as a git repository while
+   * the start-up check works through the other projects (#454).
+   */
+  refreshPlainFolder(id: string): RefreshProjectResponse | null {
+    const { path } = this.get(id);
+    const detected = isDirectory(path) ? detectPlainFolder(path) : null;
+    return detected ? this.apply(id, detected) : null;
+  }
+
+  /** Reconcile the project with what was detected, appending `project.updated` if it changed. */
+  private apply(id: string, detected: ProjectDetection): RefreshProjectResponse {
     const result = this.reconcile(this.get(id), detected, new Date().toISOString());
     if (result.changed) {
       this.deps.store.append([
@@ -212,7 +270,13 @@ export class ProjectService {
     const current = this.get(id);
     if (current.kind !== "github") return { project: current };
     const { github: _github, remoteWarning: _warning, ...rest } = current;
-    const next: Project = { ...rest, kind: "local", updatedAt: new Date().toISOString() };
+    // Docker sandboxes clone from GitHub: a local project's sessions run locally again.
+    const next: Project = {
+      ...rest,
+      kind: "local",
+      execution: { backend: "local" },
+      updatedAt: new Date().toISOString(),
+    };
     this.deps.store.append([
       { type: "project.updated", sessionId: null, payload: { project: next } },
     ]);
@@ -239,8 +303,11 @@ export class ProjectService {
       name,
       slug: this.uniqueSlug(slugify(name)),
       path,
+      isGitRepo: detected.isGitRepo,
       defaultBranch: detected.defaultBranch,
       defaultProvider: req.defaultProvider ?? null,
+      defaultModel: null,
+      defaultEffort: null,
       autonomy: req.autonomy ?? null,
       autonomyMode: "assisted" as const,
       visionPath: DEFAULT_VISION_PATH,
@@ -248,6 +315,7 @@ export class ProjectService {
       killSwitch: false,
       timezone: null,
       agentCiEnv: true,
+      execution: { backend: "local" as const },
       pinned: false,
       sortOrder: this.nextSortOrder(),
       createdAt: now,

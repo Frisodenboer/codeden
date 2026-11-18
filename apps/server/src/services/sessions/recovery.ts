@@ -1,6 +1,7 @@
 import type { ProviderInfo, Session } from "@codeden/contracts";
 import { errorMessage } from "../errors";
 import { type RunnerDeps, type RunnerPort, runnerForSession } from "../runner-port";
+import { lastCompaction } from "./compact";
 import type { SessionLauncher } from "./launcher";
 import { isTurnRunningError } from "./outbox-holds";
 import type { SessionRepo } from "./repo";
@@ -14,6 +15,14 @@ export interface RecoveryDeps extends RunnerDeps {
   repo: SessionRepo;
   sessions: SessionService;
   launcher: SessionLauncher;
+  /**
+   * After recovery: hide the provider conversations a crash or kill left in a provider's own
+   * apps, skipping sessions given to `skip` (`ProviderHistoryService.sweep`).
+   */
+  sweepVendorHistory?: (
+    runner: RunnerPort,
+    skip: (sessionId: string) => boolean,
+  ) => Promise<{ hidden: string[]; failed: number }>;
   log?: (message: string) => void;
 }
 
@@ -22,18 +31,23 @@ const isCutOff = (status: string) => (CUT_OFF as readonly string[]).includes(sta
 
 /**
  * After a runner (re)connects: resume its sessions whose turn was cut off by a runner drain,
- * restart or crash, with an automatic "continue" message, and deliver messages that were
- * queued before a server restart. Idle sessions are resumed lazily on their next message.
+ * restart or crash, with an automatic "continue" message (not when that turn was a compaction:
+ * those go idle), and deliver messages that were queued before a server restart. Idle sessions
+ * are resumed lazily on their next message.
  * Only sessions that runner hosts (`sessions.runnerId`, else the home runner) are touched.
  */
 export class SessionRecovery {
   private readonly running = new Map<string, Promise<void>>();
+  /** The vendor-history sweep in progress (or queued) for each runner. */
+  private readonly sweeping = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: RecoveryDeps) {}
 
   /**
    * Called when a current runner is connected and configured; `runnerId` is its journal id
-   * (omitted: the home runner). Never throws.
+   * (omitted: the home runner). Resolves once recovery is done; the sweep that follows runs on
+   * its own, so it never holds recovery up, and a runner that reconnects meanwhile is recovered
+   * again rather than waiting on it. Never throws.
    */
   onRunnerReady(runnerId?: string): Promise<void> {
     const key = runnerId ?? "";
@@ -80,16 +94,50 @@ export class SessionRecovery {
       // first, so a dead approval can't keep the resumed session waiting.
       repo.closeOrphanedTurns(id);
       const session = repo.find(id)?.session;
-      if (session && isCutOff(session.status)) {
-        await this.resume(session, runner.providers());
-        hosted = undefined;
+      if (!session || !isCutOff(session.status)) continue;
+      if (lastCompaction(repo, session)) {
+        this.settleCompaction(session);
+        continue;
       }
+      await this.resume(session, runner.providers());
+      hosted = undefined;
     }
 
     sessions.releaseOutboxes(onThisRunner);
     for (const id of sessions.sessionsWithQueuedMessages().filter(onThisRunner)) {
       await sessions.flushOutbox(id).catch(() => undefined);
     }
+
+    // Sessions resumed above are mid-turn again (and hosted): the sweep leaves them alone.
+    this.sweepAfterRecovery(runnerId ?? "", runner);
+  }
+
+  /**
+   * Hide what a crash left in providers' own apps, without anyone waiting on it. One sweep per
+   * runner at a time: a reconnect's sweep runs after the one in progress, with its own view of
+   * which sessions to leave alone.
+   */
+  private sweepAfterRecovery(key: string, runner: RunnerPort): void {
+    const sweepVendorHistory = this.deps.sweepVendorHistory;
+    if (!sweepVendorHistory) return;
+    const { sessions } = this.deps;
+    const before = this.sweeping.get(key) ?? Promise.resolve();
+    const sweep = before.then(async () => {
+      const swept = await sweepVendorHistory(
+        runner,
+        (id) => sessions.launching.has(id) || sessions.isDelivering(id),
+      ).catch(() => undefined);
+      if (swept?.hidden.length || swept?.failed) {
+        this.deps.log?.(
+          `recovery: hid ${swept.hidden.length} conversations a restart left in a provider's app` +
+            (swept.failed ? ` (${swept.failed} failed)` : ""),
+        );
+      }
+    });
+    this.sweeping.set(key, sweep);
+    void sweep.finally(() => {
+      if (this.sweeping.get(key) === sweep) this.sweeping.delete(key);
+    });
   }
 
   /** The sessions the runner hosts right now; undefined (and logged) when it can't say. */
@@ -101,6 +149,17 @@ export class SessionRecovery {
       this.deps.log?.(`recovery: runner status failed: ${errorMessage(error)}`);
       return undefined;
     }
+  }
+
+  /**
+   * The turn cut off was a compaction ("Compact now", or the factory's before a scout round):
+   * there is no task to continue, and "continue where you left off" would re-run the finished
+   * one before it. The session goes idle, as after a failed compaction; compacting again is up
+   * to the user, and messages queued behind it (a round's brief) are delivered next.
+   */
+  private settleCompaction(session: Session): void {
+    this.deps.log?.(`recovery: session ${session.id} was cut off while compacting; left idle`);
+    this.deps.repo.update(session.id, (s) => (isCutOff(s.status) ? { ...s, status: "idle" } : s));
   }
 
   private async resume(session: Session, providers: ProviderInfo[]): Promise<void> {

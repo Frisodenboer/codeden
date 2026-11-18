@@ -21,7 +21,10 @@
   "mcp": true,
   "skills": true,
   "liveAutonomy": true,
-  "readOnly": true
+  "readOnly": true,
+  "compact": true,
+  "mcpStatus": true,
+  "hookRuns": true
  },
  "preamble": [],
  "turns": [

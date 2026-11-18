@@ -1,20 +1,47 @@
-import type { ProviderStatus, RateLimitWindow } from "@codeden/contracts";
+import type { ProviderIssue, ProviderStatus, RateLimitWindow } from "@codeden/contracts";
 import { errorMessage } from "../errors";
 import type { RunnerPort } from "../runner-port";
+import { providerLoginCommand } from "../setup/tool-lookup";
+import type { ProviderBackoff, ProviderBackoffStore } from "./provider-backoffs";
 
 /**
  * Which providers can take new factory work (§10.1, Provider availability). A provider is
- * available unless the runner's `detect()` says it isn't installed or isn't signed in, its
- * usage service window is `limited` until a reset still ahead, or a factory session on it just
- * failed because of the provider (usage limit, sign-in, start failure). Detection is cached and
- * refreshed in the background every few minutes; a tick never waits for it, and a provider not
- * detected yet counts as available.
+ * available unless the runner's `detect()` says it isn't installed, is older than CodeDen runs
+ * at all (a `version_unsupported` issue with a `minVersion`) or isn't signed in, its usage
+ * service window is `limited` until a reset still ahead, or a factory session on it failed
+ * because of the provider. Detection is cached and refreshed in the background every few
+ * minutes; a tick never waits for it, and a provider not detected yet counts as available.
+ *
+ * After such a failure the provider is backed off, and the back-off survives a restart
+ * (`provider_backoffs`). A usage limit lasts until its reset, a CLI too old or a failed start a
+ * fixed while. A sign-in failure doesn't fix itself on a timer: it lasts until detection reports
+ * a different login (signed out and in again, another account or method, a new expiry), until
+ * a person asks to try again (Check now, Retry), or the safety re-try every few hours in case
+ * detection can't see the change.
  */
 
 /** Why a provider can't take new work, and until when (null: not known). */
 export interface Unavailable {
   reason: string;
   until: string | null;
+}
+
+/** Whether a provider can run new work now and, when it can't, why and what fixes it. */
+export interface ProviderRunnable {
+  runnable: boolean;
+  /** Why not, as a phrase after its name: "too old (0.36.0, needs 0.68.0+)", "not signed in". */
+  reason: string | null;
+  /** When it can run again, when known (a usage limit's reset, a failure's back-off). */
+  until: string | null;
+  /** What detection says, e.g. "Gemini CLI 0.36.0 is too old (needs 0.68.0+). Update it." */
+  detail: string | null;
+  /** The fix detection names: install, sign in or upgrade, with the command to run. */
+  fix: ProviderIssue["fix"] | null;
+  /**
+   * One line to show: "Gemini CLI is too old (0.36.0, needs 0.68.0+): run `npm install -g
+   * @google/gemini-cli@latest`". Null when it can run.
+   */
+  message: string | null;
 }
 
 /** A rate-limit window as the usage service stores it. */
@@ -30,22 +57,55 @@ export interface ProviderAvailabilityDeps {
   now: () => Date;
   /** How often detection runs again (default 5 minutes). */
   detectEveryMs?: number;
+  /** Where back-offs are kept across restarts (none: in memory only). */
+  backoffs?: ProviderBackoffStore;
   log?: (message: string) => void;
+}
+
+/** A factory session's failure because of its provider (`providerFailure`). */
+export interface ProviderCause extends Unavailable {
+  /** Its login needs the user (error kind `auth`): backed off until the login changes. */
+  signin?: boolean;
+}
+
+/** Why a provider can't take new work, with the detection issue that explains it. */
+interface Blocked {
+  unavailable: Unavailable;
+  issue: ProviderIssue | null;
 }
 
 /** A `limited` reading without a reset time counts for this long after it was seen. */
 const LIMITED_WITHOUT_RESET_MS = 60 * 60_000;
-/** A provider that failed to start or sign in is skipped for this long (then tried again). */
+/** A provider that failed to start (or is too old) is skipped for this long, then tried again. */
 export const PROVIDER_FAILURE_BACKOFF_MS = 30 * 60_000;
+/**
+ * A provider that failed to sign in is tried again after this long even when detection sees no
+ * new login (some logins, such as an expired token in a credentials file, look the same).
+ */
+export const SIGNIN_RETRY_MS = 6 * 60 * 60_000;
+
+/** The login detection reports, to tell a new one: signed in, method, account, expiry. */
+function loginOf(status: ProviderStatus | undefined): string | null {
+  // A detection that couldn't tell says nothing about the login.
+  if (!status || status.loggedIn === null) return null;
+  return JSON.stringify([
+    status.loggedIn,
+    status.authMethod,
+    status.account,
+    status.loginExpiresAt,
+  ]);
+}
 
 export class ProviderAvailability {
   private statuses = new Map<string, ProviderStatus>();
   private checkedAt = 0;
   private running: Promise<void> | undefined;
-  /** Providers a factory session just failed on, until when. */
-  private readonly failures = new Map<string, Unavailable>();
+  /** Providers a factory session failed on, and until when (persisted through `backoffs`). */
+  private readonly failures: Map<string, ProviderBackoff>;
 
-  constructor(private readonly deps: ProviderAvailabilityDeps) {}
+  constructor(private readonly deps: ProviderAvailabilityDeps) {
+    this.failures = deps.backoffs?.all() ?? new Map();
+  }
 
   /**
    * Start detecting again in the background when the last detection is older than the interval.
@@ -61,6 +121,21 @@ export class ProviderAvailability {
     });
   }
 
+  /**
+   * Detect now and wait for it (joining one already running), whatever the interval: for a
+   * person's action, such as Retry right after signing in or updating a CLI.
+   */
+  async detectNow(): Promise<void> {
+    if (!this.running) {
+      if (!this.deps.runner.isConnected()) return;
+      this.checkedAt = this.deps.now().getTime();
+      this.running = this.detect().finally(() => {
+        this.running = undefined;
+      });
+    }
+    await this.running;
+  }
+
   private async detect(): Promise<void> {
     try {
       const res = await this.deps.runner.request(
@@ -68,30 +143,154 @@ export class ProviderAvailability {
         60_000,
       );
       this.statuses = new Map(res.statuses.map((s) => [s.providerId, s]));
+      this.noticeLogins();
     } catch (error) {
       // Tried again next interval; what was known stays.
       this.deps.log?.(`factory: provider detection failed: ${errorMessage(error)}`);
     }
   }
 
-  /** A factory session failed because of its provider: skip it for new work until `until`. */
-  markFailed(provider: string, reason: string, until: string | null): void {
-    const at =
-      until ?? new Date(this.deps.now().getTime() + PROVIDER_FAILURE_BACKOFF_MS).toISOString();
-    this.failures.set(provider, { reason, until: at });
+  /**
+   * After a detection: a provider backed off for its sign-in whose login is now different (it
+   * was signed out and in again, another account, a new expiry) can take new work again. The
+   * first login seen after a failure detection hadn't seen yet is the one to compare with.
+   */
+  private noticeLogins(): void {
+    for (const [provider, backoff] of this.failures) {
+      if (!backoff.signin) continue;
+      const login = loginOf(this.statuses.get(provider));
+      if (login === null || login === backoff.login) continue;
+      if (backoff.login === null) {
+        this.setFailure(provider, { ...backoff, login });
+      } else {
+        this.deps.log?.(`factory: ${provider} has a new login; new work can use it again`);
+        this.clearFailure(provider);
+      }
+    }
+  }
+
+  /**
+   * A factory session failed because of its provider: skip it for new work until `until` (a
+   * usage limit's reset), a fixed while when that isn't known, or, for a sign-in failure, until
+   * its login changes (see the class).
+   */
+  markFailed(provider: string, reason: string, until: string | null, signin = false): void {
+    const now = this.deps.now();
+    if (signin) {
+      this.setFailure(provider, {
+        reason,
+        until: new Date(now.getTime() + SIGNIN_RETRY_MS).toISOString(),
+        signin: true,
+        login: loginOf(this.statuses.get(provider)),
+        failedAt: now.toISOString(),
+      });
+      return;
+    }
+    this.setFailure(provider, {
+      reason,
+      until: until ?? new Date(now.getTime() + PROVIDER_FAILURE_BACKOFF_MS).toISOString(),
+      signin: false,
+      login: null,
+      failedAt: now.toISOString(),
+    });
+  }
+
+  /**
+   * A person asks to try again (Check now, Retry): the sign-in back-off of `provider` (or of
+   * every provider) ends, and providers are detected again in the background. The next failure
+   * backs it off again.
+   */
+  recheck(provider?: string): void {
+    for (const [id, backoff] of this.failures) {
+      if (backoff.signin && (provider === undefined || id === provider)) this.clearFailure(id);
+    }
+    this.checkedAt = 0;
+    this.refresh();
+  }
+
+  private setFailure(provider: string, backoff: ProviderBackoff): void {
+    this.failures.set(provider, backoff);
+    this.deps.backoffs?.put(provider, backoff);
+  }
+
+  private clearFailure(provider: string): void {
+    this.failures.delete(provider);
+    this.deps.backoffs?.remove(provider);
   }
 
   /** Why `provider` can't take new work now, or null when it can. */
   unavailable(provider: string): Unavailable | null {
+    return this.check(provider)?.unavailable ?? null;
+  }
+
+  /**
+   * Whether `provider` can run new work now and, when it can't, why, until when, and the fix
+   * detection names (the issue's message and command). `name` is the provider's name for the
+   * message ("Gemini CLI"). `ignoreFailures` leaves out the back-off after a factory session
+   * failed on it (a person's own Retry decides for itself).
+   */
+  runnable(
+    provider: string,
+    name = provider,
+    opts: { ignoreFailures?: boolean } = {},
+  ): ProviderRunnable {
+    const found = this.check(provider, opts.ignoreFailures);
+    if (!found) {
+      return { runnable: true, reason: null, until: null, detail: null, fix: null, message: null };
+    }
+    const { unavailable: u, issue } = found;
+    const fix = issue?.fix ?? null;
+    return {
+      runnable: false,
+      reason: u.reason,
+      until: u.until,
+      detail: issue?.message ?? null,
+      fix,
+      message: `${unavailableText(name, u)}${fix ? `: run \`${fix.command}\`` : ""}`,
+    };
+  }
+
+  /** Why `provider` can't take new work, with the detection issue that explains it, if any. */
+  private check(provider: string, ignoreFailures = false): Blocked | null {
     const now = this.deps.now().getTime();
     const status = this.statuses.get(provider);
-    if (status && !status.installed) return { reason: "not installed", until: null };
-    if (status && status.loggedIn === false) return { reason: "not signed in", until: null };
+    const issue = (...codes: ProviderIssue["code"][]) =>
+      status?.issues.find((i) => codes.includes(i.code)) ?? null;
+    const because = (reason: string, found: ProviderIssue | null, until: string | null = null) => ({
+      unavailable: { reason, until },
+      issue: found,
+    });
+    if (status && !status.installed) {
+      return because("not installed", issue("not_installed", "broken_install"));
+    }
+    const tooOld = status?.issues.find((i) => i.code === "version_unsupported" && i.minVersion);
+    if (tooOld) {
+      const version = status?.version ?? "unknown version";
+      return because(`too old (${version}, needs ${tooOld.minVersion}+)`, tooOld);
+    }
+    if (status && status.loggedIn === false) {
+      return because("not signed in", issue("not_logged_in"));
+    }
     const limited = this.limitedUntil(provider, now);
-    if (limited !== undefined) return { reason: "at its usage limit", until: limited };
+    if (limited !== undefined) return because("at its usage limit", null, limited);
+    if (ignoreFailures) return null;
     const failed = this.failures.get(provider);
-    if (failed?.until && Date.parse(failed.until) > now) return failed;
-    if (failed) this.failures.delete(provider);
+    if (failed && Date.parse(failed.until) > now) {
+      if (!failed.signin) return because(failed.reason, null, failed.until);
+      // Until its login changes: no time to show, and signing in is the fix.
+      const command = providerLoginCommand(provider);
+      return because(
+        failed.reason,
+        command
+          ? {
+              code: "not_logged_in",
+              message: "A factory session failed to sign in. Sign in again.",
+              fix: { kind: "login", command },
+            }
+          : null,
+      );
+    }
+    if (failed) this.clearFailure(provider);
     return null;
   }
 

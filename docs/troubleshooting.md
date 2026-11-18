@@ -107,6 +107,32 @@ A Claude login close to expiry shows as a warning; signing in again clears it.
 
 OpenCode with no connected provider is a warning rather than an error: its own free models work without an account. `opencode auth login` connects a provider (Anthropic, OpenAI, and many more); API keys in your environment and providers in `opencode.json` count too. CodeDen checks with `opencode auth list --standalone`, which runs a private OpenCode server for a few seconds and never starts or touches OpenCode's background service.
 
+### CodeDen's sessions show up in the Codex app
+
+The Codex apps (the ChatGPT desktop app's Codex, the Codex IDE extension) list every Codex conversation on your machine as yours, including the ones CodeDen starts for factory reviewers, builders, PMs and other sessions. CodeDen keeps its own out of that list.
+
+**A CodeDen conversation is visible in the Codex app only while one of its turns is running.** The rest of the time it is under the app's **Archived** conversations. CodeDen archives it when the turn ends, and unarchives it just before the next turn, a resume or a fork, so CodeDen's sessions keep their full history. Your own conversations are never touched.
+
+- A copy CodeDen makes when you fork a session is archived as soon as it is made.
+- A turn that fails to start, an interrupted turn, and a Codex process that crashes all leave the conversation archived.
+- If CodeDen itself is killed mid-turn, it archives what was left in the list the next time it starts.
+- One exception: a session whose agent started Codex sub-agents stays visible until you stop or archive the session (or CodeDen restarts). Archiving it earlier could cut off agents its next turn still talks to.
+
+Sessions from older CodeDen versions are still listed. To hide them, open **Settings → Providers → Provider apps** and choose **Review** next to **Hide CodeDen's sessions from the Codex app**. CodeDen lists the conversations it started that the Codex app still shows (found by its own record of them, never by their titles) and archives them once you confirm. They are archived, not deleted: they appear under the Codex app's archived conversations, and CodeDen can still resume and fork them.
+
+Claude Code, OpenCode and Gemini CLI don't add CodeDen's sessions to your own lists. Claude Code labels them as SDK sessions, which its `/resume` leaves out. OpenCode's are archived. Gemini CLI lists sessions per folder, and CodeDen's run in their own worktrees. The Cursor CLI does list them; see the next section.
+
+### CodeDen's sessions show up in the Cursor CLI's chat list
+
+Since Cursor CLI 2026.07.06, its chat picker (`agent ls`, `agent --resume` and `/resume`) opens on **All chats**, which lists the CLI chats from every folder on your machine. That includes the chats CodeDen starts for its Cursor sessions: agent sessions, factory builders and reviewers, PMs and the orchestrator. The Cursor CLI has no way to archive or hide a chat, and no way to start one it doesn't keep, so CodeDen can't keep its chats out of that list as it does for [Codex](#codedens-sessions-show-up-in-the-codex-app). **Settings → Providers → Provider apps** doesn't offer Cursor for the same reason.
+
+To see only your own chats:
+
+- Switch the picker to its **This workspace** tab, or run `agent resume` (or `agent --continue`) from your project folder. Cursor keeps each folder's chats apart. CodeDen's agent sessions run in their own worktrees under `~/.codeden/wt/`, and the orchestrator runs in `~/.codeden/orchestrator/`, so their chats aren't in your project's list. The exception is a PM on Cursor: it works in the project root, so its chat is listed there too.
+- The Cursor editor keeps its chats apart from the CLI's, so CodeDen's never appear in the editor's chat history or its Agents window.
+
+Don't delete CodeDen's chats (with Backspace or Delete in `agent ls`, or from Cursor's folders on disk). CodeDen resumes a Cursor session by loading its chat, for example after a restart or when it brings an archived session back. Once the chat is gone, the session says *"Could not resume Cursor session … started a new one"* and the agent starts over without its earlier turns. CodeDen's own transcript of the session is kept.
+
 ### The Cursor CLI asks for `agent update`
 
 CodeDen drives the Cursor CLI through its ACP server (`agent acp`), which older builds don't have. Run `agent update` (or reinstall with `curl https://cursor.com/install -fsS | bash`, or `irm 'https://cursor.com/install?win32=true' | iex` on Windows), then press **Re-check**. Another program named `agent` on your PATH isn't Cursor's: CodeDen only uses an `agent` whose `--version` is a Cursor build, and prefers `cursor-agent` when both are installed.
@@ -148,7 +174,7 @@ npm uses your normal configuration (`.npmrc`, `npm_config_registry`, proxy setti
 
 ### An update failed or won't apply
 
-One-click updates install into `~/.codeden/app/<version>/` with npm, then CodeDen restarts into the new version (see [Updating](../README.md#updating)).
+One-click updates install into `~/.codeden/app/<version>/` with npm, then CodeDen restarts into the new version (see [Updating](reference.md#updating)).
 
 - **"Couldn't update to X: npm install exited ..."**: npm's reason follows, usually a network, proxy or registry problem. npm uses your normal configuration (`.npmrc`, proxy settings). Fix it, then press **Retry**, or run `codeden update` to see npm's full output.
 - **"Update installed. Restart CodeDen to finish"**: CodeDen couldn't restart itself (it wasn't started by the `codeden` command, or the new version didn't answer within two minutes). Run `codeden stop`, then start it again the usual way; the new version starts.
@@ -202,7 +228,7 @@ Check, in order: the master switch (**Settings → General → Automations**), t
 
 ### The factory isn't doing anything
 
-Open the factory panel. A **paused** loop shows its reason (budget reached, repeated failures, a revert); resume it once you've looked. A **stopped** loop means a kill switch is on, either the project's or **Settings → General → Global factory kill switch**. Only issues opened after you enabled the mode, or labelled `codeden-factory`, are picked up.
+Open the factory panel. A **paused** loop shows its reason (budget reached, repeated failures, a revert); resume it once you've looked. A **stopped** loop means a kill switch is on, either the project's or **Settings → General → Global factory kill switch**. **Draining: N items in flight** means someone chose **Finish current work, then stop**: nothing new starts until those items finish and the factory stops, or until you press **Resume**. Only issues opened after you enabled the mode, or labelled `codeden-factory`, are picked up.
 
 ## Windows notes
 

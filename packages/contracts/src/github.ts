@@ -3,8 +3,8 @@ import { GitHubIssueRef, GitHubPrRef, Id, Timestamp } from "./common";
 
 /**
  * GitHub issue and pull request flow (§9): projections synced from GitHub, the events the
- * sync emits, and the HTTP shapes of `/api/projects/:id/github/*`, `/api/prs/:id` and
- * `/api/sessions/:id/github`. Local-only projects never have any of this.
+ * sync emits, and the HTTP shapes of `/api/projects/:id/github/*`, `/api/prs/:id` (and its
+ * `/diff`) and `/api/sessions/:id/github`. Local-only projects never have any of this.
  */
 
 // ---------------------------------------------------------------- connection
@@ -37,6 +37,13 @@ export type GithubSyncStatus = z.infer<typeof GithubSyncStatus>;
 
 // ---------------------------------------------------------------- entities
 
+/**
+ * Why a closed issue was closed, as GitHub says (`state_reason`): done, not planned, or a
+ * duplicate of another issue.
+ */
+export const GithubIssueStateReason = z.enum(["completed", "not_planned", "duplicate"]);
+export type GithubIssueStateReason = z.infer<typeof GithubIssueStateReason>;
+
 /** One issue (pull requests excluded), as projected into `github_issues`. */
 export const GithubIssue = z.object({
   projectId: Id,
@@ -51,6 +58,11 @@ export const GithubIssue = z.object({
   createdAt: Timestamp.nullable(),
   updatedAt: Timestamp,
   closedAt: Timestamp.nullable(),
+  /**
+   * Why it was closed; null while open, when GitHub doesn't say, and on issues synced before
+   * this was tracked.
+   */
+  stateReason: GithubIssueStateReason.nullable().optional(),
   /** CodeDen sessions working on this issue (from each session's `issue`). */
   sessionIds: z.array(Id).default([]),
 });
@@ -156,21 +168,66 @@ export const GithubPr = z.object({
 });
 export type GithubPr = z.infer<typeof GithubPr>;
 
+/** One changed file of a PR, as GitHub lists it. */
+export const GithubPrFile = z.object({
+  path: z.string(),
+  /** The path before a rename or copy. */
+  previousPath: z.string().optional(),
+  /** `added`, `removed`, `modified`, `renamed`, `copied`, `changed` or `unchanged`. */
+  status: z.string(),
+  additions: z.int().nonnegative(),
+  deletions: z.int().nonnegative(),
+});
+export type GithubPrFile = z.infer<typeof GithubPrFile>;
+
+/**
+ * GitHub's detailed merge state of a PR (REST `mergeable_state`, GraphQL `MergeStateStatus`):
+ * - `clean`: mergeable, with its commit status passing; `has_hooks`: the same, with pre-receive
+ *   hooks;
+ * - `behind`: the base branch requires branches to be up to date and this one isn't;
+ * - `blocked`: a required check or review is missing; `unstable`: mergeable, with checks that
+ *   aren't passing; `dirty`: the merge commit can't be made (conflicts); `draft`;
+ * - `unknown`: GitHub hasn't worked it out yet. A value this build doesn't know reads as this.
+ */
+export const PrMergeState = z
+  .enum(["clean", "has_hooks", "behind", "blocked", "unstable", "dirty", "draft", "unknown"])
+  .catch("unknown");
+export type PrMergeState = z.infer<typeof PrMergeState>;
+
 /** `/api/prs/:id`: the projection plus live details. */
 export const GithubPrDetails = GithubPr.extend({
   body: z.string(),
   additions: z.int().nonnegative(),
   deletions: z.int().nonnegative(),
-  files: z.array(
-    z.object({
-      path: z.string(),
-      status: z.string(),
-      additions: z.int().nonnegative(),
-      deletions: z.int().nonnegative(),
-    }),
-  ),
+  /** How many files GitHub counts as changed: more than `files.length` past GitHub's 3000-file list. */
+  changedFiles: z.int().nonnegative(),
+  /** GitHub's merge state when it was read (see `PrMergeState`); absent from older servers. */
+  mergeState: PrMergeState.optional(),
+  /** Every changed file GitHub lists (up to 3000), without patches (see `/api/prs/:id/diff`). */
+  files: z.array(GithubPrFile),
 });
 export type GithubPrDetails = z.infer<typeof GithubPrDetails>;
+
+/** One file of `/api/prs/:id/diff`: the changed file and its patch. */
+export const GithubPrDiffFile = GithubPrFile.extend({
+  /**
+   * Unified patch with `diff --git`, `---` and `+++` headers, ready for the diff renderer.
+   * Null when GitHub sends none: binary files, very large diffs, and renames or new files
+   * without content changes.
+   */
+  patch: z.string().nullable(),
+});
+export type GithubPrDiffFile = z.infer<typeof GithubPrDiffFile>;
+
+/** `/api/prs/:id/diff`: every changed file of a PR (up to GitHub's 3000) with its patch. */
+export const GithubPrDiff = z.object({
+  /** The head commit the diff was read at. */
+  headSha: z.string().nullable(),
+  /** How many files GitHub counts as changed (can exceed `files.length`, see above). */
+  changedFiles: z.int().nonnegative(),
+  files: z.array(GithubPrDiffFile),
+});
+export type GithubPrDiff = z.infer<typeof GithubPrDiff>;
 
 /** Build the `/api/prs/:id` id of a PR. */
 export function githubPrId(projectId: string, number: number): string {

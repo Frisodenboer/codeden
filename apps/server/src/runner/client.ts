@@ -11,21 +11,24 @@ import {
   RunnerCommandResults,
   type RunnerConnectionStatus,
   type RunnerEventMessage,
-  type RunnerLock,
   type RunnerStream,
   RunnerToServerMessage,
   type RunnerWelcome,
   type ServerToRunnerMessage,
 } from "@codeden/contracts";
 import { eq } from "drizzle-orm";
-import WebSocket from "ws";
 import type { Db } from "../db/client";
 import { runnerState } from "../db/schema";
 import { ingestRunnerEvent } from "../events/ingest";
 import type { EventStore } from "../events/store";
+import type { McpHandler } from "../mcp/endpoint";
 import { journalIdRefusal } from "./identity";
-import { type RunnerLaunchConfig, type RunnerStartTimeouts, startRunnerProcess } from "./launcher";
-import { isProcessAlive, probeRunnerLock, readLiveRunnerLock } from "./lock";
+import type { RunnerLaunchConfig, RunnerStartTimeouts } from "./launcher";
+import { isProcessAlive } from "./lock";
+import { McpLinkServer } from "./mcp-link";
+import type { RunnerTransport, RunnerTransportHandlers } from "./transport";
+import { type ExecLinkConfig, openExecTransport } from "./transport-exec";
+import { findOrStartRunner, openLoopbackTransport } from "./transport-loopback";
 import { UntrustedRunnerGuard } from "./untrusted";
 
 export interface RunnerClientOptions {
@@ -46,11 +49,18 @@ export interface RunnerClientOptions {
    * on its first connection and the same on every later one (`identity.ts`, `untrusted.ts`).
    */
   untrusted?: boolean;
+  /**
+   * Reach the runner through an exec link (`codeden runner-link` next to it, `docs/remote-runners.md`
+   * §6). Without one, the `loopback` transport finds it through `lockFile` (and `launch`).
+   */
+  link?: ExecLinkConfig;
+  /** The runner's data directory (loopback: where a started runner lives and logs). */
   home: string;
+  /** Loopback: the runner's lock file. */
   lockFile: string;
   db: Db;
   store: EventStore;
-  /** How to start a runner when none is live; `null` only attaches to an existing one. */
+  /** Loopback: how to start a runner when none is live; `null` only attaches to one. */
   launch: RunnerLaunchConfig | null;
   /** Called on every connection status change. */
   onStatus?: (status: RunnerConnectionStatus) => void;
@@ -67,6 +77,12 @@ export interface RunnerClientOptions {
    * every handshake so its local proxy (§4.4) forwards there.
    */
   mcpUpstreamUrl?: string;
+  /**
+   * Instead, tunnel the runner's MCP proxy over this connection (`docs/remote-runners.md`
+   * §11): the runner is configured with `mcpLink`, and its `mcp.request`s are answered here
+   * with this handler (the one `/mcp` uses). For runners that can't reach the server's loopback.
+   */
+  mcpLink?: McpHandler;
   /** How long a version-mismatch drain may wait for running turns. Default 5 minutes. */
   drainTimeoutMs?: number;
   /**
@@ -80,6 +96,9 @@ export interface RunnerClientOptions {
    */
   onReady?: (runnerId: string) => void;
 }
+
+/** Where a runner runs, as its `welcome` reported it (each part absent from older runners). */
+export type RunnerHostInfo = Pick<RunnerWelcome, "platform" | "arch" | "home" | "backend">;
 
 interface Pending {
   name: RunnerCommandName;
@@ -99,17 +118,35 @@ export class RunnerCommandError extends Error {
   }
 }
 
+/**
+ * A command's result, checked against its schema: one over a cap (a file chunk past its size,
+ * which keeps `fs.*` and `transfer.*` frames within `WORKSPACE_FS_MAX_FRAME_BYTES`) fails with
+ * `too_large`, anything else malformed with `invalid_result`.
+ */
+export function commandResult<N extends RunnerCommandName>(
+  name: N,
+  raw: unknown,
+): RunnerCommandResult<N> {
+  const parsed = RunnerCommandResults[name].safeParse(raw);
+  if (parsed.success) return parsed.data as RunnerCommandResult<N>;
+  const tooLarge = parsed.error.issues.some((issue) => issue.code === "too_big");
+  throw tooLarge
+    ? new RunnerCommandError("too_large", `The runner's ${name} result is larger than it may be`)
+    : new RunnerCommandError("invalid_result", `The runner's ${name} result is malformed`);
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Wait `ms`, or less when `signal` aborts first. */
 const pause = (ms: number, signal: AbortSignal) =>
   delay(ms, undefined, { signal }).catch(() => undefined);
 
 /**
- * Server side of the runner protocol (§4.3): finds or starts the runner, connects,
- * handshakes, persists durable events (acking by seq after commit) and reconnects.
+ * Server side of the runner protocol (§4.3): reaches the runner over a `RunnerTransport`
+ * (finding or starting a local one through its lock file, or opening an exec link), handshakes,
+ * persists durable events (acking by seq after commit) and reconnects, resuming by seq.
  */
 export class RunnerClient {
-  private ws: WebSocket | undefined;
+  private transport: RunnerTransport | undefined;
   private stopped = false;
   /** Aborted by `stop()`: cancels the connection attempt in flight (probe, start, handshake). */
   private abort = new AbortController();
@@ -122,6 +159,7 @@ export class RunnerClient {
   private lastAckedSeq = 0;
   private proxyUrl: string | null = null;
   private runnerPid: number | undefined;
+  private where: RunnerHostInfo | null = null;
   private current: RunnerConnectionStatus = {
     state: "starting",
     runnerId: null,
@@ -146,6 +184,16 @@ export class RunnerClient {
     return this.proxyUrl;
   }
 
+  /** Where the runner runs, from its last `welcome`; null before one (or from older runners). */
+  get hostInfo(): RunnerHostInfo | null {
+    return this.where;
+  }
+
+  /** The current exec link process's pid, when the link is a local child process. */
+  get linkPid(): number | undefined {
+    return this.transport?.linkPid;
+  }
+
   /**
    * Ensure a runner is live and connect. Resolves once the handshake completed; rejects with
    * `runner_unavailable` when `stop()` comes first.
@@ -168,8 +216,8 @@ export class RunnerClient {
     command: RunnerCommandOf<N>,
     timeoutMs = 30_000,
   ): Promise<RunnerCommandResult<N>> {
-    const ws = this.ws;
-    if (!ws || this.current.state !== "connected") {
+    const transport = this.transport;
+    if (!transport || this.current.state !== "connected") {
       throw this.unavailable("is not connected");
     }
     const id = randomUUID();
@@ -182,9 +230,16 @@ export class RunnerClient {
       this.pending.set(id, { name: command.name, resolve, reject, timer });
     });
     this.guard?.sending(command as RunnerCommand);
-    this.send({ type: "command", id, command: command as RunnerCommand });
-    const raw = await result;
-    return RunnerCommandResults[command.name as N].parse(raw) as RunnerCommandResult<N>;
+    try {
+      transport.send({ type: "command", id, command: command as RunnerCommand });
+    } catch (error) {
+      // Too large for the link: fail now rather than at the timeout.
+      const pending = this.pending.get(id);
+      this.pending.delete(id);
+      if (pending) clearTimeout(pending.timer);
+      pending?.reject(new RunnerCommandError("too_large", (error as Error).message));
+    }
+    return commandResult(command.name as N, await result);
   }
 
   /**
@@ -195,15 +250,9 @@ export class RunnerClient {
   async stop(): Promise<void> {
     this.stopped = true;
     this.abort.abort();
-    const ws = this.ws;
-    this.ws = undefined;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      await new Promise<void>((resolve) => {
-        ws.once("close", () => resolve());
-        ws.close(1000, "server stopping");
-        setTimeout(resolve, 1000).unref();
-      });
-    }
+    const transport = this.transport;
+    this.transport = undefined;
+    await transport?.close("server stopping");
     await this.attempt;
     this.failPending("client stopped");
   }
@@ -231,10 +280,9 @@ export class RunnerClient {
   private async runConnectLoop(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
-        const lock = await this.ensureRunner(signal);
-        await this.connect(lock, signal);
+        await this.connect(signal);
         this.reconnectDelay = 250;
-        return; // `close` handler restarts the loop.
+        return; // `onClosed` restarts the loop.
       } catch (error) {
         if (signal.aborted) return; // stopped: whatever failed was cancelled
         const message = error instanceof Error ? error.message : String(error);
@@ -246,109 +294,139 @@ export class RunnerClient {
     }
   }
 
-  private async ensureRunner(signal: AbortSignal): Promise<RunnerLock> {
-    const existing = readLiveRunnerLock(this.opts.lockFile);
-    if (existing && (await probeRunnerLock(existing, undefined, signal))) return existing;
+  /**
+   * Open a transport (finding or starting a local runner first), handshake, resume. `signal`
+   * (`stop()`) cancels the attempt at any point: the probe, the start, opening the transport or
+   * the handshake, which then drops the transport.
+   */
+  private async connect(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
-    if (existing) {
-      this.opts.log?.(`runner: pid ${existing.pid} does not answer; starting a new runner`);
-    }
-    if (!this.opts.launch) throw new Error("No live runner and launching is disabled");
-    this.opts.log?.("runner: starting a new runner process");
-    // A retry after a failed start keeps showing why the previous attempt failed.
-    const previous = this.current.state === "disconnected" ? this.current.lastError : null;
-    this.setStatus({ ...this.current, state: "starting", lastError: previous });
-    return startRunnerProcess({
-      launch: this.opts.launch,
-      home: this.opts.home,
-      lockFile: this.opts.lockFile,
-      stale: existing,
-      timeouts: this.opts.startTimeouts,
-      signal,
-      onSlow: ({ pid, elapsedMs }) => {
-        const s = Math.round(elapsedMs / 1000);
-        this.opts.log?.(`runner: pid ${pid} is still starting after ${s} s; waiting for it`);
-        const lastError = "The runner is taking longer than usual to start";
-        this.setStatus({ ...this.current, state: "starting", lastError });
-      },
-    });
-  }
-
-  private connect(lock: RunnerLock, signal: AbortSignal): Promise<void> {
-    signal.throwIfAborted();
-    this.runnerPid = lock.pid;
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${lock.port}/runner`, {
-        headers: { authorization: `Bearer ${lock.token}` },
-      });
-      // `stop()` during the handshake drops the connection; once connected it closes cleanly.
-      const cancel = () => ws.terminate();
-      signal.addEventListener("abort", cancel, { once: true });
+    let settle: (error?: Error) => void = () => undefined;
+    const handshake = new Promise<void>((resolve, reject) => {
       let settled = false;
-      const settle = (error?: Error) => {
+      settle = (error) => {
         if (settled) return;
         settled = true;
         signal.removeEventListener("abort", cancel);
         if (error) reject(error);
         else resolve();
       };
-      ws.on("open", () => {
-        this.ws = ws;
-        this.send({
-          type: "hello",
-          protocolVersion: RUNNER_PROTOCOL_VERSION,
-          serverVersion: CODEDEN_VERSION,
-        });
-      });
-      // Whether this connection's `welcome` was accepted: events count only after it.
-      let welcomed = false;
-      ws.on("message", (data) => {
+    });
+    handshake.catch(() => undefined); // awaited below; may settle before that
+    // A transport let go after a failed handshake: its end changes nothing any more.
+    let abandoned = false;
+    let transport: RunnerTransport | undefined;
+    // `stop()` during the handshake drops the transport; once connected it closes cleanly.
+    const cancel = () => {
+      settle(new Error("Runner connection cancelled"));
+    };
+    // Whether this connection's `welcome` was accepted: events count only after it.
+    let welcomed = false;
+    // Agents' MCP requests over this connection, when the runner's proxy tunnels them (§11).
+    const mcp = this.opts.mcpLink && this.mcpLinkServer(this.opts.mcpLink, () => transport);
+    const handlers: RunnerTransportHandlers = {
+      onMessage: (raw) => {
         try {
-          const msg = RunnerToServerMessage.parse(JSON.parse(data.toString()));
+          const msg = RunnerToServerMessage.parse(raw);
           if (msg.type === "welcome") {
-            // A handshake that completes after `stop()` is discarded, never recorded as connected.
-            if (signal.aborted) return void ws.terminate();
+            // A handshake that completes after `stop()` is discarded, never recorded as
+            // connected; a failed handshake closes the transport (below).
+            if (signal.aborted) return void settle(new Error("stopped"));
             if (welcomed) return; // one handshake per connection
             // Refused: the connect loop shows the reason as the last error and retries.
             const refused = this.welcomeRefusal(msg);
-            if (refused) {
-              ws.terminate();
-              return settle(new Error(refused));
-            }
+            if (refused) return void settle(new Error(refused));
             welcomed = true;
           } else if ((msg.type === "event" || msg.type === "stream") && !welcomed) {
+            return;
+          }
+          if (msg.type === "mcp.request" || msg.type === "mcp.cancel" || msg.type === "mcp.ack") {
+            if (welcomed) mcp?.receive(msg);
             return;
           }
           this.handle(msg, settle);
         } catch (error) {
           this.opts.log?.(`runner: bad message: ${(error as Error).message}`);
         }
-      });
-      ws.on("error", (error) => settle(error));
-      ws.on("close", () => {
-        const wasConnected = this.current.state === "connected";
-        if (this.ws === ws) this.ws = undefined;
-        settle(new Error("Runner connection closed during handshake"));
-        if (wasConnected && this.runnerId) {
-          this.opts.store.append([
-            {
-              type: "runner.disconnected",
-              sessionId: null,
-              payload: {
-                ...this.recordRef(),
-                runnerId: this.runnerId,
-                reason: "connection closed",
-              },
-            },
-          ]);
-        }
-        this.failPending("connection closed");
-        if (this.current.state !== "incompatible") {
-          this.setStatus({ ...this.current, state: "disconnected" });
-        }
-        if (!this.stopped && wasConnected) void this.connectLoop();
-      });
+      },
+      onClose: (detail) => {
+        mcp?.close();
+        settle(new Error(detail ?? "Runner connection closed during handshake"));
+        if (!abandoned) this.onClosed(transport, detail);
+      },
+      log: this.opts.log,
+    };
+    transport = await this.openTransport(handlers, signal);
+    this.transport = transport;
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    this.send({
+      type: "hello",
+      protocolVersion: RUNNER_PROTOCOL_VERSION,
+      serverVersion: CODEDEN_VERSION,
     });
+    try {
+      await handshake;
+    } catch (error) {
+      // Rejected, stopped, or the link ended before `welcome`: leave no socket or process behind.
+      abandoned = true;
+      if (this.transport === transport) this.transport = undefined;
+      void transport.close("handshake failed");
+      throw error;
+    }
+  }
+
+  private async openTransport(
+    handlers: RunnerTransportHandlers,
+    signal: AbortSignal,
+  ): Promise<RunnerTransport> {
+    const link = this.opts.link;
+    if (link) return openExecTransport(link, handlers);
+    const lock = await findOrStartRunner({
+      home: this.opts.home,
+      lockFile: this.opts.lockFile,
+      launch: this.opts.launch,
+      startTimeouts: this.opts.startTimeouts,
+      signal,
+      log: this.opts.log,
+      onStarting: () => {
+        // A retry after a failed start keeps showing why the previous attempt failed.
+        const previous = this.current.state === "disconnected" ? this.current.lastError : null;
+        this.setStatus({ ...this.current, state: "starting", lastError: previous });
+      },
+      onSlow: () => {
+        const lastError = "The runner is taking longer than usual to start";
+        this.setStatus({ ...this.current, state: "starting", lastError });
+      },
+    });
+    this.runnerPid = lock.pid;
+    return openLoopbackTransport(lock, handlers, signal);
+  }
+
+  /** A transport that completed its handshake (or was mid-handshake) ended. */
+  private onClosed(transport: RunnerTransport | undefined, detail: string | undefined): void {
+    // A transport a newer one replaced changes nothing (`stop` clears it before closing).
+    if (this.transport !== undefined && this.transport !== transport) return;
+    const wasConnected = this.current.state === "connected";
+    this.transport = undefined;
+    if (wasConnected && this.runnerId) {
+      this.opts.store.append([
+        {
+          type: "runner.disconnected",
+          sessionId: null,
+          payload: {
+            ...this.recordRef(),
+            runnerId: this.runnerId,
+            reason: this.opts.link && detail ? detail : "connection closed",
+          },
+        },
+      ]);
+    }
+    this.failPending("connection closed");
+    if (this.current.state !== "incompatible") {
+      this.setStatus({ ...this.current, state: "disconnected" });
+    }
+    if (!this.stopped && wasConnected) void this.connectLoop();
   }
 
   private handle(msg: RunnerToServerMessage, settle: (error?: Error) => void): void {
@@ -401,6 +479,8 @@ export class RunnerClient {
 
   private onWelcome(msg: RunnerWelcome): void {
     this.runnerId = msg.runnerId;
+    const { platform, arch, home, backend } = msg;
+    this.where = platform || arch || home || backend ? { platform, arch, home, backend } : null;
     const row = this.opts.db
       .select()
       .from(runnerState)
@@ -445,13 +525,20 @@ export class RunnerClient {
   private afterHandshake(msg: RunnerWelcome): void {
     const log = this.opts.log;
     const mismatch = msg.runnerVersion !== CODEDEN_VERSION && this.opts.launch !== null;
-    const configured = this.opts.mcpUpstreamUrl
-      ? this.request({ name: "runner.configure", mcpUpstreamUrl: this.opts.mcpUpstreamUrl })
-          .then((r) => {
-            this.proxyUrl = r.mcpProxyUrl;
+    // The proxy tunnels over this connection, or forwards to the server's loopback `/mcp`.
+    const mcpUpstreamUrl = this.opts.mcpLink ? null : this.opts.mcpUpstreamUrl;
+    const configured =
+      mcpUpstreamUrl !== undefined
+        ? this.request({
+            name: "runner.configure",
+            mcpUpstreamUrl,
+            ...(this.opts.mcpLink ? { mcpLink: true } : {}),
           })
-          .catch((error: unknown) => log?.(`runner: configure failed: ${String(error)}`))
-      : Promise.resolve();
+            .then((r) => {
+              this.proxyUrl = r.mcpProxyUrl;
+            })
+            .catch((error: unknown) => log?.(`runner: configure failed: ${String(error)}`))
+        : Promise.resolve();
     if (!mismatch && !msg.draining) {
       void configured.then(() => {
         if (this.runnerId === msg.runnerId && this.current.state === "connected") {
@@ -498,8 +585,43 @@ export class RunnerClient {
     this.send({ type: "ack", seq: msg.seq });
   }
 
+  /**
+   * Answers one connection's `mcp.request`s. An untrusted runner may only use tokens of
+   * sessions routed to it (as its events); any other is answered as an invalid token.
+   */
+  private mcpLinkServer(
+    handler: McpHandler,
+    transport: () => RunnerTransport | undefined,
+  ): McpLinkServer {
+    const { log } = this.opts;
+    const guard = this.guard;
+    return new McpLinkServer({
+      handler,
+      send: (frame) => {
+        try {
+          transport()?.send(frame);
+        } catch (error) {
+          log?.(`runner: ${(error as Error).message}`);
+        }
+      },
+      accept:
+        guard &&
+        ((claims) => {
+          if (guard.servesSession(claims.sessionId, this.runnerId)) return true;
+          log?.(`runner: refused an MCP token of session ${claims.sessionId}, not routed to it`);
+          return false;
+        }),
+      log,
+    });
+  }
+
+  /** Protocol housekeeping (hello, resume, acks, pongs): small, and dropped when closed. */
   private send(msg: ServerToRunnerMessage): void {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+    try {
+      this.transport?.send(msg);
+    } catch (error) {
+      this.opts.log?.(`runner: ${(error as Error).message}`);
+    }
   }
 
   private failPending(reason: string): void {

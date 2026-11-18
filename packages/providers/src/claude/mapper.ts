@@ -1,8 +1,17 @@
 import { randomUUID } from "node:crypto";
-import type { AgentEvent, ErrorInfo, Item, Usage } from "@codeden/contracts";
+import {
+  type AgentEvent,
+  type ErrorInfo,
+  type Item,
+  type McpServerState,
+  sameMcpServers,
+  type Usage,
+} from "@codeden/contracts";
 import { str } from "../util/text";
 import { toProviderCommands } from "./commands";
 import { rejectedResetsAt, resultError, type TurnErrorSignals } from "./errors";
+import { ClaudeHookRuns } from "./hook-runs";
+import { toMcpServerStates } from "./mcp-status";
 import { apiRetryNotice, compactedNotice, compactFailedNotice, compactingNotice } from "./notices";
 import { StreamAssembler } from "./stream";
 import { SubagentTracker, type ThreadCtx } from "./subagents";
@@ -27,6 +36,8 @@ export interface MapperOptions {
   cwd: string;
   emit: (event: AgentEvent) => void;
   newId?: () => string;
+  /** Clock for hook run durations (tests). */
+  now?: () => number;
   /**
    * A subagent finished with tokens counted from its streamed messages, whose output figures
    * are not final: the session can read its transcript and pass it to `correctSubagentUsage`.
@@ -46,6 +57,7 @@ export class ClaudeEventMapper {
   private readonly newId: () => string;
   private readonly subagents: SubagentTracker;
   private readonly tools: ToolTracker;
+  private readonly hookRuns: ClaudeHookRuns;
   private rootTurnId: string | undefined;
   private readonly stream: StreamAssembler;
   private contextTokens: number | undefined;
@@ -70,6 +82,8 @@ export class ClaudeEventMapper {
   private lastChainUuid: string | undefined;
   /** The `/` command list last reported, so an unchanged list isn't sent again. */
   private commandsKey: string | undefined;
+  /** The MCP server states last reported, so an unchanged list isn't sent again. */
+  private mcpServers: McpServerState[] | undefined;
 
   constructor(opts: MapperOptions) {
     this.rootThreadId = `${opts.sessionId}:thread-root`;
@@ -95,6 +109,12 @@ export class ClaudeEventMapper {
       tools: this.tools,
       newId: this.newId,
     });
+    this.hookRuns = new ClaudeHookRuns({
+      turn: () =>
+        this.rootTurnId ? { threadId: this.rootThreadId, turnId: this.rootTurnId } : undefined,
+      item: (ctx, phase, item) => this.item(ctx, phase, item),
+      now: opts.now ?? Date.now,
+    });
   }
 
   get turnId(): string | undefined {
@@ -117,6 +137,20 @@ export class ClaudeEventMapper {
     this.emit({ type: "session.updated", commands: list });
   }
 
+  /**
+   * Report the session's MCP servers and their live state (`system/init`'s `mcp_servers`, or a
+   * `mcpServerStatus()` refresh) as `session.updated { mcpServers }`, when they differ from the
+   * last list reported. A refresh that lost a failed server's error keeps the one already known
+   * (init carries none). Returns the list as reported.
+   */
+  reportMcpServers(list: unknown): McpServerState[] {
+    const next = toMcpServerStates(list, this.mcpServers);
+    if (sameMcpServers(next, this.mcpServers)) return next;
+    this.mcpServers = next;
+    this.emit({ type: "session.updated", mcpServers: next });
+    return next;
+  }
+
   /** Emit `thread.started` for the root thread (once, at session open). */
   start(resumeToken?: string): void {
     this.emit({ type: "thread.started", thread: { id: this.rootThreadId } });
@@ -135,6 +169,7 @@ export class ClaudeEventMapper {
     this.signals = {};
     this.lastChainUuid = undefined;
     this.emit({ type: "turn.started", threadId: this.rootThreadId, turnId });
+    this.hookRuns.turnStarted({ threadId: this.rootThreadId, turnId });
     return turnId;
   }
 
@@ -320,6 +355,7 @@ export class ClaudeEventMapper {
   }
 
   private onSystem(msg: Raw): void {
+    if (this.hookRuns.handle(msg)) return;
     if (msg.subtype === "init") {
       const sessionId = str(msg, "session_id");
       const model = str(msg, "model");
@@ -332,6 +368,7 @@ export class ClaudeEventMapper {
           model: this.model,
         });
       }
+      if (Array.isArray(msg.mcp_servers)) this.reportMcpServers(msg.mcp_servers);
     } else if (msg.subtype === "commands_changed") {
       this.reportCommands(msg.commands);
     } else if (msg.subtype === "task_started") {
@@ -351,6 +388,10 @@ export class ClaudeEventMapper {
         });
       }
     } else if (msg.subtype === "compact_boundary") {
+      // The context left after the compaction, when reported; the next turn reports it otherwise.
+      const post = (msg.compact_metadata as Raw | undefined)?.post_tokens;
+      if (typeof post === "number" && Number.isInteger(post) && post >= 0)
+        this.contextTokens = post;
       this.item(this.rootCtx(), "item.completed", compactedNotice(this.takeCompactNoticeId()));
     } else if (msg.subtype === "api_retry") {
       // One notice per run of retries, updated in place as the attempts go up.
@@ -365,6 +406,19 @@ export class ClaudeEventMapper {
         this.item(this.rootCtx(), "item.completed", notice);
       }
     }
+  }
+
+  /**
+   * Begin a root turn that compacts the conversation on request (`/compact`), with its
+   * "compacting" notice shown at once; the compaction's outcome replaces it. Returns the turn id.
+   */
+  beginCompaction(): string {
+    const turnId = this.beginTurn();
+    if (!this.compactNoticeId) {
+      this.compactNoticeId = this.newId();
+      this.item(this.rootCtx(), "item.completed", compactingNotice(this.compactNoticeId));
+    }
+    return turnId;
   }
 
   /** The id of the "compacting" notice to replace, or a fresh one. */
@@ -429,6 +483,7 @@ export class ClaudeEventMapper {
     this.stream.finish(status, (item) => this.item(ctx, "item.completed", item));
     if (outcome.type !== "completed") this.subagents.interruptForeground(turnId);
     this.tools.finishTurn(ctx, outcome.type === "completed");
+    this.hookRuns.turnEnded(turnId, outcome.type === "completed");
     this.rootTurnId = undefined;
     this.interruptRequested = false;
     const end = { ...ctx, ...(this.lastChainUuid ? { forkPoint: this.lastChainUuid } : {}) };
@@ -446,5 +501,6 @@ export class ClaudeEventMapper {
   closeAll(): void {
     if (this.rootTurnId) this.endTurn({ type: "interrupted", reason: "user" });
     this.subagents.interruptAll();
+    this.hookRuns.closeAll();
   }
 }

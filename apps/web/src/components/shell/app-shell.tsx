@@ -3,10 +3,12 @@ import { useEffect } from "react";
 import { useRoleSession } from "@/components/orchestration/role-chat";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
+import { ReviewDialog } from "@/components/thread/review-dialog";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { RightPanel } from "@/components/workbench/right-panel";
 import { TerminalDrawer } from "@/components/workbench/terminal-drawer";
 import { useSession, useSnapshot } from "@/lib/queries";
+import { hasRightPanel } from "@/lib/session-workspace";
 import { useViewport } from "@/lib/viewport";
 import { DRAWER, RIGHT, SIDEBAR, useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
@@ -52,8 +54,8 @@ export function AppShell() {
   const viewport = useViewport();
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const sessionId = useCurrentSessionId();
-  // The workbench panel belongs to sessions that own a worktree.
-  const hasWorkbench = Boolean(useSession(sessionId)?.worktreePath);
+  // Every agent session has the panel, in a worktree or in place (#409).
+  const hasWorkbench = hasRightPanel(useSession(sessionId));
   useGlobalShortcuts();
   useFirstRunRedirect();
   const inlineSidebar = !viewport.drawerNav;
@@ -134,6 +136,7 @@ export function AppShell() {
       <CommandPalette />
       <AddProjectDialog />
       <HandoffDialog />
+      <ReviewDialog />
       <ShortcutsDialog />
       <LiveEffects />
     </div>

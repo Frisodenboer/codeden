@@ -1,9 +1,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { messageFrom } from "@codeden/contracts";
+import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
 import type { Db } from "../db/client";
 import type { EventStore } from "../events/store";
+import { noSandboxes, type SandboxService } from "../execution/sandboxes";
 import { ToolRegistry } from "../mcp/registry";
 import { McpTokenStore } from "../mcp/tokens";
 import { allTools } from "../mcp/tools";
@@ -17,11 +18,14 @@ import { BrowserService } from "./browser/browser-service";
 import { type Exec, runTool } from "./exec";
 import { type FactoryOptions, FactoryService } from "./factory/factory-service";
 import { type FactoryGithub, GithubFactoryPort } from "./factory/github-port";
+import { FILE_RESET_NOTICES, reportFileReset } from "./file-reset-notice";
 import { ConfigFiles } from "./files/config-files";
+import { createGitBroker, type GitBroker } from "./git-broker";
 import { GithubService, type GithubServiceDeps } from "./github/github-service";
 import { projectTrustedAuthors } from "./github/review-trust";
 import { ImageService } from "./images/image-service";
 import { InboxService } from "./inbox-service";
+import { RunFailedSettler } from "./inbox-settle";
 import { GithubServicePort } from "./orchestration/github-port";
 import {
   type OrchestrationOptions,
@@ -30,10 +34,18 @@ import {
 import type { AutomationPort, GithubPort } from "./orchestration/ports";
 import { ProjectService } from "./projects/project-service";
 import { ProjectRedetector } from "./projects/redetector";
-import { type RunnerPort, type RunnerRouter, redetectProviders, singleRunner } from "./runner-port";
+import { ProviderHistoryService } from "./providers/history";
+import {
+  isRemoteRunner,
+  type RunnerPort,
+  type RunnerRouter,
+  redetectProviders,
+  singleRunner,
+} from "./runner-port";
 import type { SecretStore } from "./secrets";
 import { AutoArchive, type AutoArchiveDeps } from "./sessions/auto-archive";
 import { AutoRetry, type AutoRetryDeps } from "./sessions/auto-retry";
+import { ChecksLoop } from "./sessions/checks-loop";
 import { GeneratedImages } from "./sessions/generated-images";
 import { SessionLauncher } from "./sessions/launcher";
 import { SessionLifecycle } from "./sessions/lifecycle";
@@ -58,6 +70,7 @@ import { ProviderUtilityService, runnerOneShot, type UtilityService } from "./ut
 import { LocalSttService, type LocalSttServiceDeps } from "./voice/local/local-stt-service";
 import { VoiceService } from "./voice/voice-service";
 import { WorkbenchService } from "./workbench/workbench-service";
+import { remoteWorkspaceFs, type WorkspaceFs, workspaceFsFor } from "./workspace-fs/workspace-fs";
 
 export interface ServicesOptions {
   db: Db;
@@ -68,6 +81,13 @@ export interface ServicesOptions {
   runner: RunnerPort;
   /** Routes each session to its own runner (`docs/remote-runners.md` §8); default: `runner`. */
   runners?: RunnerRouter;
+  /** Clone URLs and brokered git credentials for sandbox runners (§9); tests inject one. */
+  gitBroker?: GitBroker;
+  /**
+   * Containers for projects whose sessions run in them (`docs/remote-runners.md` §8); made by
+   * the server next to its runner hub. Without it every project runs locally.
+   */
+  sandboxes?: SandboxService;
   secrets: SecretStore;
   exec?: Exec;
   /** Finds claude, codex and gh for the setup checks (tests fake it with `exec`). */
@@ -95,7 +115,10 @@ export interface ServicesOptions {
   /** GitHub API transport and poll intervals (tests point them at a fake GitHub). */
   github?: Pick<GithubServiceDeps, "fetch" | "baseUrl" | "idleIntervalMs" | "activeIntervalMs">;
   /** Automation clock, scheduler timings and file rescans (tests). */
-  automations?: Pick<AutomationServiceDeps, "now" | "scheduler" | "templatesDir" | "rescanMs">;
+  automations?: Pick<
+    AutomationServiceDeps,
+    "now" | "scheduler" | "templatesDir" | "rescanMs" | "fetch"
+  >;
   /** Factory loop timings and its GitHub port (§10.1; tests pass a scripted GitHub). */
   factory?: FactoryOptions & { github?: FactoryGithub };
   /** How the hosting process was started and how it restarts into another version (§16). */
@@ -122,6 +145,8 @@ export interface AppServices {
   runner: RunnerPort;
   /** Which runner serves each session. */
   runners: RunnerRouter;
+  /** Execution backends and the sandboxes of projects whose sessions run in containers. */
+  sandboxes: SandboxService;
   secrets: SecretStore;
   utility: UtilityService;
   projects: ProjectService;
@@ -139,6 +164,8 @@ export interface AppServices {
   tools: ToolRegistry;
   workbench: WorkbenchService;
   inbox: InboxService;
+  /** Settles failed runs whose work moved on (§11.1), at startup and as work changes. */
+  inboxSettler: RunFailedSettler;
   artifacts: ArtifactService;
   /** Session browsers in the runner (§12.2), for the panel and the agent tools. */
   browser: BrowserService;
@@ -177,13 +204,20 @@ export interface AppServices {
   /** Continues agent sessions after transient failures and usage limits. */
   autoRetry: AutoRetry;
   autoArchive: AutoArchive;
+  /** "Keep going until checks pass": runs a session's frozen checks after each turn (§9). */
+  checksLoop: ChecksLoop;
+  /** Hides CodeDen's conversations from providers' own apps (Settings → Providers). */
+  providerHistory: ProviderHistoryService;
   userHome: string;
+  /** A session's files, on the server's disk or its runner's (`docs/remote-runners.md` §10). */
+  workspaceFs(session: Session): WorkspaceFs;
 }
 
 export function createServices(opts: ServicesOptions): AppServices {
   const exec = opts.exec ?? runTool;
   const userHome = opts.userHome ?? homedir();
   const runners = opts.runners ?? singleRunner(opts.runner);
+  const sandboxes = opts.sandboxes ?? noSandboxes(opts.db, opts.runner);
   const utility =
     opts.utility ??
     new ProviderUtilityService({
@@ -214,6 +248,11 @@ export function createServices(opts: ServicesOptions): AppServices {
     if (!sessions) throw new Error("Session service not ready");
     return sessions.respond(sessionId, { requestId, response });
   });
+  // Runners that don't share this disk clone the project and get git credentials per operation
+  // (§9.2). The token is read when an operation needs it, from the GitHub connection below.
+  const gitBroker =
+    opts.gitBroker ??
+    createGitBroker({ exec, token: async () => (await github.auth.token())?.value ?? null });
   const launcher = new SessionLauncher({
     repo: sessionRepo,
     projects,
@@ -221,9 +260,20 @@ export function createServices(opts: ServicesOptions): AppServices {
     runners,
     inbox,
     home: opts.paths.home,
+    artifacts,
     worktreesDir: opts.paths.worktrees,
     orchestratorDir: opts.paths.orchestrator,
     tokens: mcpTokens,
+    git: gitBroker,
+    sandboxes,
+    log: opts.log,
+  });
+  // Before the session service: a start in a project the start-up check hasn't reached checks it.
+  const redetector = new ProjectRedetector({
+    projects,
+    store: opts.store,
+    repo: sessionRepo,
+    onGithubChanged: (projectId) => github.sync.soon(projectId, { now: true }),
     log: opts.log,
   });
   sessions = new SessionService({
@@ -239,7 +289,26 @@ export function createServices(opts: ServicesOptions): AppServices {
     questions,
     tokens: mcpTokens,
     utility,
+    sandboxes,
+    projectChecks: redetector,
   });
+  const checksLoop = new ChecksLoop({
+    db: opts.db,
+    store: opts.store,
+    repo: sessionRepo,
+    project: (id) => {
+      try {
+        return projects.get(id);
+      } catch {
+        return undefined;
+      }
+    },
+    runnerOf: (id) => runners.forSession(id),
+    send: (id, input) => sessions.send(id, { input, whenBusy: "queue" }, "codeden"),
+    hasPendingMessage: (id) => sessions.hasOutbox(id) || sessions.isDelivering(id),
+    log: opts.log,
+  });
+  sessions.setCheckRuns(checksLoop);
   const queue = new QueueService({
     outbox,
     repo: sessionRepo,
@@ -269,19 +338,13 @@ export function createServices(opts: ServicesOptions): AppServices {
     exec,
     secrets: opts.secrets,
     home: opts.paths.home,
+    git: gitBroker,
     ...opts.github,
     log: opts.log,
   });
   // The factory and issue triage share it, so both trust the same issue authors.
   const factoryGithub = opts.factory?.github ?? new GithubFactoryPort(github);
   const trustedAuthors = projectTrustedAuthors(projects);
-  const redetector = new ProjectRedetector({
-    projects,
-    store: opts.store,
-    repo: sessionRepo,
-    onGithubChanged: (projectId) => github.sync.soon(projectId, { now: true }),
-    log: opts.log,
-  });
   const setup = new SetupService({
     exec,
     settings: opts.settings,
@@ -333,9 +396,12 @@ export function createServices(opts: ServicesOptions): AppServices {
     trustedAuthors,
     automation: opts.orchestration?.automation ?? automations,
     timezone: () => usage.timezone(),
+    // The factory is created below; the digest asks it at wake time.
+    factoryLoop: (projectId) => factory.loopSummary(projectId),
     options: opts.orchestration,
     log: opts.log,
   });
+  const providerHistory = new ProviderHistoryService({ db: opts.db, runner: opts.runner, runners });
   const worktreeCleanup = new WorktreeCleanup({
     repo: sessionRepo,
     projects,
@@ -344,6 +410,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     store: opts.store,
     settings: () => opts.settings.get(),
     stopSession: (id) => (sessions as SessionService).stop(id),
+    sandboxes,
     inbox,
     ...opts.worktreeCleanup,
     log: opts.log,
@@ -382,6 +449,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     paths: opts.paths,
     runner: opts.runner,
     runners,
+    sandboxes,
     secrets: opts.secrets,
     utility,
     projects,
@@ -396,9 +464,17 @@ export function createServices(opts: ServicesOptions): AppServices {
       launcher,
       runner: opts.runner,
       runners,
+      sweepVendorHistory: (runner, skip) => providerHistory.sweep(runner, skip),
       log: opts.log,
     }),
     inbox,
+    inboxSettler: new RunFailedSettler({
+      store: opts.store,
+      repo: sessionRepo,
+      inbox,
+      factoryItems: (projectId) => factory.data.items(projectId),
+      log: opts.log,
+    }),
     artifacts,
     browser: new BrowserService({
       runner: opts.runner,
@@ -414,7 +490,10 @@ export function createServices(opts: ServicesOptions): AppServices {
       artifacts,
       repo: sessionRepo,
       usageFile: join(opts.paths.home, "image-usage.json"),
+      onUsageReset: (reset) =>
+        reportFileReset(reset, FILE_RESET_NOTICES.imageUsage, { store: opts.store, log: opts.log }),
       generatedDir: join(opts.paths.home, "generated"),
+      remoteWorkspace: (session) => remoteWorkspaceFs({ runner: opts.runner, runners }, session),
       log: opts.log,
     }),
     voice: new VoiceService({
@@ -435,6 +514,8 @@ export function createServices(opts: ServicesOptions): AppServices {
       store: opts.store,
       repo: sessionRepo,
       artifacts,
+      runner: opts.runner,
+      runners,
       log: opts.log,
     }),
     prFeedback: new PrFeedbackService({
@@ -445,6 +526,8 @@ export function createServices(opts: ServicesOptions): AppServices {
       trustedAuthors,
       log: opts.log,
     }),
+    providerHistory,
+    checksLoop,
     autoRetry: new AutoRetry({
       db: opts.db,
       store: opts.store,
@@ -479,6 +562,7 @@ export function createServices(opts: ServicesOptions): AppServices {
       mcpProxyUrl: (sessionId) => runners.forSession(sessionId).mcpProxyUrl(),
       runner: opts.runner,
       reportedCommands: (sessionId) => reportedCommands(opts.db, sessionId),
+      isRemote: (sessionId) => isRemoteRunner(runners.forSession(sessionId)),
     }),
     github,
     orchestration,
@@ -491,8 +575,12 @@ export function createServices(opts: ServicesOptions): AppServices {
       repo: sessionRepo,
       runner: opts.runner,
       runners,
+      projects,
+      git: gitBroker,
     }),
     tools: undefined as unknown as ToolRegistry,
+    workspaceFs: (session) =>
+      workspaceFsFor({ runner: opts.runner, runners, home: opts.paths.home }, session),
   };
   services.tools = new ToolRegistry(allTools, services, opts.log);
   return services;

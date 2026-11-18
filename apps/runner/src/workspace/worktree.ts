@@ -9,8 +9,9 @@ import { git, gitOk, isWorkTree } from "../git/exec";
 import { currentBranch, defaultBranch } from "../git/ops";
 import type { ProcessSupervisor } from "../process/supervisor";
 import { endProcessesInside } from "../process/worktree-processes";
+import { prepareClone } from "./clone";
 import { copyLocalFiles } from "./local-files";
-import { readProjectConfig } from "./project-config";
+import { PROJECT_CONFIG_PATH, readProjectConfig } from "./project-config";
 import { pruneWorktrees, removeWorkspace, worktreeState } from "./removal";
 import { runSetup, type SetupStep } from "./setup";
 import { discardFolder, isManagedWorktreePath } from "./trash";
@@ -36,6 +37,12 @@ export function slugFromPath(repoPath: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 40);
   return slug || "project";
+}
+
+/** The project folder of a strategy that needs one (the schema requires it for all but `clone`). */
+function repoPathOf(cmd: RunnerCommandOf<"workspace.prepare">): string {
+  if (!cmd.repoPath) throw new CommandError("bad_request", "repoPath is required");
+  return cmd.repoPath;
 }
 
 function branchExists(cwd: string, branch: string): Promise<boolean> {
@@ -124,8 +131,9 @@ async function createWorktree(
   cmd: RunnerCommandOf<"workspace.prepare">,
   ctx: WorkspaceContext,
 ): Promise<{ cwd: string; branch: string | null; created: boolean; newBranch?: boolean }> {
-  const repo = await topLevel(cmd.repoPath).catch(() => {
-    throw new CommandError("not_a_repo", `${cmd.repoPath} is not a git repository`);
+  const repoPath = repoPathOf(cmd);
+  const repo = await topLevel(repoPath).catch(() => {
+    throw new CommandError("not_a_repo", `${repoPath} is not a git repository`);
   });
   const short = sessionShort(cmd.sessionId);
   const slug = cmd.projectSlug ?? slugFromPath(repo);
@@ -162,7 +170,7 @@ async function restoreForkStart(
   } catch (error) {
     const undo = {
       name: "workspace.remove" as const,
-      repoPath: cmd.repoPath,
+      repoPath: repoPathOf(cmd),
       path: target.cwd,
       force: true,
       ...(target.newBranch && target.branch ? { deleteBranch: target.branch } : {}),
@@ -174,9 +182,11 @@ async function restoreForkStart(
 
 /**
  * `workspace.prepare` (§9): resolve the session's working directory (repo root, an existing
- * worktree, or a new worktree under `<home>/wt/<slug>/<short>` on a new branch), restore a
+ * worktree, a new worktree under `<home>/wt/<slug>/<short>` on a new branch, or a clone under
+ * `<home>/ws/<short>` for a runner that doesn't share the server's disk), restore a
  * forked session's starting checkpoint into a new one, then run `.codeden/project.json` setup
- * (new worktrees only) and the explicit setup commands.
+ * (new worktrees and clones only) and the explicit setup commands. Project setup that matches
+ * none of `seenSetups` is held instead (`heldSetup`): it came from a change no person has seen.
  */
 export async function prepareWorkspace(
   cmd: RunnerCommandOf<"workspace.prepare">,
@@ -185,10 +195,10 @@ export async function prepareWorkspace(
   let target: { cwd: string; branch: string | null; created: boolean };
   switch (cmd.strategy) {
     case "repo_root": {
-      if (!existsSync(cmd.repoPath))
-        throw new CommandError("not_found", `${cmd.repoPath} not found`);
-      const isRepo = await isWorkTree(cmd.repoPath);
-      const cwd = isRepo ? await topLevel(cmd.repoPath) : resolve(cmd.repoPath);
+      const repoPath = repoPathOf(cmd);
+      if (!existsSync(repoPath)) throw new CommandError("not_found", `${repoPath} not found`);
+      const isRepo = await isWorkTree(repoPath);
+      const cwd = isRepo ? await topLevel(repoPath) : resolve(repoPath);
       target = { cwd, branch: isRepo ? await currentBranch(cwd) : null, created: false };
       break;
     }
@@ -209,8 +219,8 @@ export async function prepareWorkspace(
         // of the branch. Only on creation, so a retried start never overwrites the fork's work.
         await restoreForkStart(cmd, { ...made, newBranch }, ctx);
         // A fresh checkout lacks the project's git-ignored local config (Claude settings
-        // override with its provider key, .env files): bring it over from the main checkout.
-        const copied = copyLocalFiles(await topLevel(cmd.repoPath), made.cwd);
+        // override with its provider key, .env files): bring it over from the main checkout (a clone has none).
+        const copied = cmd.repoPath ? copyLocalFiles(await topLevel(cmd.repoPath), made.cwd) : [];
         if (copied.length > 0) {
           ctx.emit({
             kind: "workspace.setup",
@@ -224,6 +234,9 @@ export async function prepareWorkspace(
       target = made;
       break;
     }
+    case "clone":
+      target = await prepareClone(cmd, ctx.home, sessionShort(cmd.sessionId));
+      break;
   }
 
   const { config, error } = await readProjectConfig(target.cwd);
@@ -236,10 +249,9 @@ export async function prepareWorkspace(
       output: error,
     });
   }
-  const commands = [
-    ...(target.created && cmd.runProjectSetup !== false ? (config?.setup ?? []) : []),
-    ...cmd.setupCommands,
-  ];
+  const project = target.created && cmd.runProjectSetup !== false ? (config?.setup ?? []) : [];
+  const held = project.length > 0 && !seen(project, cmd.seenSetups);
+  const commands = [...(held ? [] : project), ...cmd.setupCommands];
   let setup: SetupStep[] = [];
   if (commands.length > 0) {
     setup = await runSetup({
@@ -250,5 +262,29 @@ export async function prepareWorkspace(
       emit: ctx.emit,
     });
   }
-  return { ...target, config, setup };
+  if (!held) return { ...target, config, setup };
+  return {
+    ...target,
+    config,
+    setup,
+    heldSetup: { commands: project, ...(await lastChange(target.cwd)) },
+  };
+}
+
+/** Whether a person has seen this setup (`seenSetups`; none given: no gate). */
+function seen(commands: readonly string[], seenSetups: readonly string[][] | undefined): boolean {
+  if (!seenSetups) return true;
+  return seenSetups.some(
+    (list) => list.length === commands.length && list.every((c, i) => c === commands[i]),
+  );
+}
+
+/** The last commit that changed `.codeden/project.json` here (for "changed in #N"). */
+async function lastChange(cwd: string): Promise<{ commit: string | null; subject: string | null }> {
+  const out = await git(cwd, ["log", "-1", "--format=%h%x00%s", "--", PROJECT_CONFIG_PATH]).then(
+    (r) => r.stdout.toString("utf8").trim(),
+    () => "",
+  );
+  const [commit, subject] = out.split("\0");
+  return { commit: commit || null, subject: subject || null };
 }
